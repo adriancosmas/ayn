@@ -60,6 +60,29 @@ EDITOR = {
              "editor.active_line.background": "#1F1F1F"},
 }
 
+# Code colours after Notion's text palette: grey comments, pink keywords, teal
+# strings, orange numbers, blue functions, purple types, red tags.
+def syntax(c):
+    col = lambda v: {"color": v}
+    return {
+        "comment": col(c["gray"]), "comment.doc": col(c["gray"]),
+        "keyword": col(c["pink"]), "title": col(c["pink"]),
+        "string": col(c["green"]), "string.escape": col(c["green"]), "string.regex": col(c["green"]),
+        "string.special": col(c["orange"]), "string.special.symbol": col(c["orange"]),
+        "number": col(c["orange"]), "boolean": col(c["orange"]), "constant": col(c["orange"]),
+        "attribute": col(c["orange"]), "variable.special": col(c["orange"]),
+        "function": col(c["blue"]), "link_text": col(c["blue"]),
+        "type": col(c["purple"]), "constructor": col(c["purple"]),
+        "tag": col(c["red"]), "text.literal": col(c["green"]), "text.code.span": col(c["green"]),
+    }
+
+SYNTAX = {
+    "light": syntax({"gray": "#9B9A97", "pink": "#AD1A72", "green": "#0F7B6C", "orange": "#D9730D",
+                     "blue": "#0B6E99", "purple": "#6940A5", "red": "#E03E3E"}),
+    "dark": syntax({"gray": "#979A9B", "pink": "#E255A1", "green": "#4DAB9A", "orange": "#FFA344",
+                    "blue": "#529CCA", "purple": "#9A6DD7", "red": "#FF7369"}),
+}
+
 src = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 themes = []
 for t in src["themes"]:
@@ -72,7 +95,9 @@ for t in src["themes"]:
     t["font.family"] = "Zalando Sans"
     t["shadow"] = False
     t["colors"] = {**t["colors"], **(LIGHT if mode == "light" else DARK)}
-    t["highlight"] = {**t.get("highlight", {}), **EDITOR[mode]}
+    hl = {**t.get("highlight", {}), **EDITOR[mode]}
+    hl["syntax"] = {**hl.get("syntax", {}), **SYNTAX[mode]}
+    t["highlight"] = hl
     themes.append(t)
 
 out = Path(__file__).resolve().parent.parent / "crates/ayn-desktop/assets/theme.json"

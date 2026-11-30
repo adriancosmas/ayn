@@ -17,7 +17,7 @@ ICONS = {
     "bookmark": "Bookmark",
     "code": "Code",
     "prompt": "MessageText",
-    "trash": "Trash",
+    "trash": "Trash6",
     "refresh": "Refresh",
     "external": "ArrowUpRight",
     "file-plus": "FilePlus",

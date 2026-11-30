@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "ayn-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "scraper",
  "serde",
@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "ayn-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ayn-core",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "ayn-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",

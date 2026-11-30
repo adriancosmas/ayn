@@ -13,9 +13,13 @@
 
 use std::collections::HashMap;
 
+use std::time::Duration;
+
+use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
 use gpui_kit::component::input::{
-    Backspace, Editor, EditorState, Enter, Escape, InputEvent, MoveDown, MoveUp, Position, Textarea,
-    TextareaState,
+    Backspace, Editor, EditorState, Enter, Escape, InputEvent, MoveDown, MoveUp, Position,
+    Textarea, TextareaState,
 };
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -227,6 +231,121 @@ pub fn shortcut<'a>(kind: &BlockKind, text: &'a str) -> Option<(BlockKind, &'a s
     line_kind(text).filter(|_| !text.starts_with(char::is_whitespace))
 }
 
+/// Languages a code block can pick, as (menu label, fence tag). The tag is
+/// what the highlighter and the Markdown fence use; `""` means detect it.
+const LANGUAGES: &[(&str, &str)] = &[
+    ("Auto detect", ""),
+    ("Plain text", "text"),
+    ("Bash", "bash"),
+    ("CSS", "css"),
+    ("Go", "go"),
+    ("HTML", "html"),
+    ("JavaScript", "javascript"),
+    ("JSON", "json"),
+    ("Markdown", "markdown"),
+    ("Python", "python"),
+    ("Rust", "rust"),
+    ("SQL", "sql"),
+    ("TOML", "toml"),
+    ("TSX", "tsx"),
+    ("TypeScript", "typescript"),
+    ("YAML", "yaml"),
+];
+
+/// Fence tags people write by hand, mapped to the tag in [`LANGUAGES`].
+fn canonical(lang: &str) -> String {
+    let l = lang.trim().to_lowercase();
+    match l.as_str() {
+        "sh" | "shell" | "zsh" => "bash",
+        "js" | "jsx" => "javascript",
+        "ts" => "typescript",
+        "py" => "python",
+        "rs" => "rust",
+        "yml" => "yaml",
+        "md" => "markdown",
+        "golang" => "go",
+        "plaintext" | "txt" | "plain" => "text",
+        other => other,
+    }
+    .to_owned()
+}
+
+/// Menu label for a fence tag.
+fn language_label(tag: &str) -> String {
+    LANGUAGES.iter().find(|l| l.1 == tag).map(|l| l.0.to_owned()).unwrap_or_else(|| tag.to_owned())
+}
+
+/// Guess the language of a snippet from its content. Cheap keyword rules, in
+/// order of how specific they are; `None` means plain text.
+pub fn detect(code: &str) -> Option<&'static str> {
+    let t = code.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let has = |p: &str| t.contains(p);
+    let first = t.lines().next().unwrap_or("");
+    let lines: Vec<&str> = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let starts = |p: &str| lines.iter().any(|l| l.starts_with(p));
+
+    if first.starts_with("#!") || starts("$ ") || starts("sudo ") || starts("npm ") || starts("cargo ")
+        || starts("git ") || starts("echo ") || starts("cd ") || starts("apt ") || starts("brew ")
+    {
+        return Some("bash");
+    }
+    if (t.starts_with('{') || t.starts_with('[')) && has("\"") && (t.ends_with('}') || t.ends_with(']')) && !has(";") {
+        return Some("json");
+    }
+    let jsx = has("</") || has("/>");
+    if jsx && (has("import ") || has("const ") || has("=>") || has("return (") || has("function ")) {
+        return Some("tsx");
+    }
+    if starts("<!DOCTYPE") || starts("<html") || (t.starts_with('<') && jsx) || has("<div") || has("<span") {
+        return Some("html");
+    }
+    if has("fn ") && (has("let ") || has("->") || has("::") || has("impl ") || has("pub "))
+        || has("use std::") || has("let mut ") || has("#[derive")
+    {
+        return Some("rust");
+    }
+    if starts("package ") || (has("func ") && (has(":=") || has("fmt."))) {
+        return Some("go");
+    }
+    if starts("def ") || starts("elif ") || starts("from ") && has(" import ") || has("print(") && !has(";")
+        || starts("import ") && !has(" from ") && !has(";") || has("self.") && has("):")
+    {
+        return Some("python");
+    }
+    let up = t.to_uppercase();
+    if (up.contains("SELECT ") && up.contains(" FROM ")) || up.contains("INSERT INTO ") || up.contains("CREATE TABLE")
+        || up.contains("UPDATE ") && up.contains(" SET ")
+    {
+        return Some("sql");
+    }
+    if has(": string") || has(": number") || has(": boolean") || starts("interface ") || starts("type ") && has(" = ")
+        || has(" as const") || has("<T>")
+    {
+        return Some("typescript");
+    }
+    if has("const ") || has("let ") || has("function ") || has("=>") || has("console.") || has("require(")
+        || starts("import ") || starts("export ")
+    {
+        return Some("javascript");
+    }
+    if has("{") && has("}") && lines.iter().any(|l| l.ends_with(';') && l.contains(':')) && !has("(") {
+        return Some("css");
+    }
+    if lines.iter().any(|l| l.starts_with('[') && l.ends_with(']')) && lines.iter().any(|l| l.contains(" = ")) {
+        return Some("toml");
+    }
+    if lines.len() > 1 && lines.iter().all(|l| l.starts_with("- ") || l.starts_with('#') || l.contains(": ") || l.ends_with(':')) {
+        return Some("yaml");
+    }
+    if starts("# ") || starts("## ") || starts("```") {
+        return Some("markdown");
+    }
+    None
+}
+
 /// `/` command: (key, label, block it creates).
 type Command = (&'static str, &'static str, fn() -> BlockKind);
 
@@ -278,6 +397,32 @@ struct Block {
     id: usize,
     kind: BlockKind,
     input: Input,
+    /// Language menu of a code block.
+    lang: Option<Entity<ComboboxState<Vec<SharedString>>>>,
+    /// Highlighter language last applied to a code block.
+    applied: String,
+}
+
+/// Drag payload: the id of the block being moved by its grip.
+#[derive(Clone, Copy)]
+struct BlockDrag(usize);
+
+struct DragGhost;
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        h_flex()
+            .h(px(ui::BTN_H))
+            .px_3()
+            .gap_2()
+            .rounded(px(999.))
+            .bg(theme.popover)
+            .text_color(theme.muted_foreground)
+            .shadow_lg()
+            .child(Icon::new(IconName::Grip))
+            .child("Move block")
+    }
 }
 
 struct Slash {
@@ -295,6 +440,8 @@ pub struct NoteBlocks {
     scroll: ScrollHandle,
     /// Block to bring into view after the next layout.
     reveal: Option<usize>,
+    /// Code block whose Copy button shows "Copied".
+    copied: Option<usize>,
 }
 
 impl EventEmitter<NoteBlocksEvent> for NoteBlocks {}
@@ -306,6 +453,12 @@ const CODE_LINE_H: f32 = 20.;
 const ROW_H: f32 = 36.;
 
 const EMPTY_HINT: &str = "Write, or type / for headings, lists, to-dos and code";
+
+/// Highlighter language for a code block: its own tag, else what the code looks like.
+fn initial_language(tag: &str, text: &str) -> String {
+    let tag = canonical(tag);
+    if tag.is_empty() { detect(text).unwrap_or("text").to_owned() } else { tag }
+}
 
 fn utf16_len(s: &str) -> u32 {
     s.encode_utf16().count() as u32
@@ -321,7 +474,7 @@ fn end_position(text: &str) -> Position {
 impl NoteBlocks {
     pub fn new(markdown: &str, scroll: ScrollHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut this =
-            Self { blocks: Vec::new(), next_id: 0, slash: None, subs: HashMap::new(), scroll, reveal: None };
+            Self { blocks: Vec::new(), next_id: 0, slash: None, subs: HashMap::new(), scroll, reveal: None, copied: None };
         for data in parse(markdown) {
             let block = this.make_block(data, window, cx);
             this.blocks.push(block);
@@ -354,20 +507,55 @@ impl NoteBlocks {
 
     /// Build the input for a block with a known id (subscriptions keyed by it).
     fn build(&mut self, id: usize, data: BlockData, window: &mut Window, cx: &mut Context<Self>) -> Block {
+        let mut lang_for_block = None;
+        let mut applied_for_block = String::new();
         let input = match &data.kind {
             BlockKind::Divider => Input::None,
             BlockKind::Code(lang) => {
                 let (lang, text) = (lang.clone(), data.text.clone());
                 let state = cx.new(|cx| {
-                    EditorState::new(window, cx).language(lang).line_number(false).soft_wrap(true).default_value(text)
+                    EditorState::new(window, cx)
+                        .language(initial_language(&lang, &text))
+                        .line_number(false)
+                        .soft_wrap(true)
+                        .default_value(text)
                 });
                 let sub = cx.subscribe_in(&state, window, move |this, _, ev: &InputEvent, _, cx| {
                     if matches!(ev, InputEvent::Change) {
+                        this.refresh_code_language(id, cx);
                         cx.emit(NoteBlocksEvent::Changed);
                     }
-                    let _ = this;
                 });
-                self.subs.insert(id, vec![sub]);
+                let tag = match &data.kind {
+                    BlockKind::Code(l) => canonical(l),
+                    _ => String::new(),
+                };
+                let items: Vec<SharedString> = LANGUAGES.iter().map(|l| SharedString::from(l.0)).collect();
+                let current = SharedString::from(language_label(&tag));
+                let menu = cx.new(|cx| {
+                    let mut m = ComboboxState::new(items, Vec::new(), window, cx).searchable(true);
+                    m.set_selected_values(&[current], window, cx);
+                    m
+                });
+                let lang_sub = cx.subscribe_in(
+                    &menu,
+                    window,
+                    move |this, _, ev: &ComboboxEvent<Vec<SharedString>>, _, cx| {
+                        if let ComboboxEvent::Change(values) = ev
+                            && let Some(label) = values.first()
+                        {
+                            let tag = LANGUAGES.iter().find(|l| l.0 == label.as_ref()).map(|l| l.1).unwrap_or("");
+                            this.set_code_language(id, tag.to_owned(), cx);
+                        }
+                    },
+                );
+                self.subs.insert(id, vec![sub, lang_sub]);
+                lang_for_block = Some(menu);
+                applied_for_block = if tag.is_empty() {
+                    detect(&data.text).unwrap_or("text").to_owned()
+                } else {
+                    tag
+                };
                 Input::Code(state)
             }
             _ => {
@@ -380,7 +568,7 @@ impl NoteBlocks {
                 Input::Text(state)
             }
         };
-        Block { id, kind: data.kind, input }
+        Block { id, kind: data.kind, input, lang: lang_for_block, applied: applied_for_block }
     }
 
     /// Placeholder only on a lone empty block, so an empty note says what to do.
@@ -643,6 +831,63 @@ impl NoteBlocks {
         self.focus_block(id, true, window, cx);
     }
 
+    /// The language menu changed: re-highlight and keep the fence tag.
+    fn set_code_language(&mut self, id: usize, tag: String, cx: &mut Context<Self>) {
+        let Some(ix) = self.index(id) else { return };
+        if let BlockKind::Code(kind_lang) = &mut self.blocks[ix].kind {
+            *kind_lang = tag;
+        }
+        self.refresh_code_language(id, cx);
+        cx.emit(NoteBlocksEvent::Changed);
+        cx.notify();
+    }
+
+    /// Apply the block's language (or the detected one) to its highlighter.
+    fn refresh_code_language(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(ix) = self.index(id) else { return };
+        let (BlockKind::Code(tag), Input::Code(state)) = (&self.blocks[ix].kind, &self.blocks[ix].input) else {
+            return;
+        };
+        let wanted = initial_language(tag, &state.read(cx).value());
+        if wanted == self.blocks[ix].applied {
+            return;
+        }
+        state.update(cx, |s, cx| s.set_highlighter(wanted.clone(), cx));
+        self.blocks[ix].applied = wanted;
+        cx.notify();
+    }
+
+    fn copy_code(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(ix) = self.index(id) else { return };
+        let text = self.text(&self.blocks[ix], cx);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied = Some(id);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            this.update(cx, |this, cx| {
+                if this.copied == Some(id) {
+                    this.copied = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Drop `from` onto `onto`: the dragged block takes the target's place.
+    fn move_block(&mut self, from: usize, onto: usize, cx: &mut Context<Self>) {
+        let (Some(a), Some(b)) = (self.index(from), self.index(onto)) else { return };
+        if a == b {
+            return;
+        }
+        let block = self.blocks.remove(a);
+        self.blocks.insert(b, block);
+        cx.emit(NoteBlocksEvent::Changed);
+        cx.notify();
+    }
+
     fn toggle_todo(&mut self, id: usize, cx: &mut Context<Self>) {
         if let Some(ix) = self.index(id)
             && let BlockKind::Todo(done) = &mut self.blocks[ix].kind
@@ -690,9 +935,7 @@ impl Render for NoteBlocks {
 
             // Text style per kind (Zalando Sans, golden scale).
             let (size, weight, color) = match b.kind {
-                BlockKind::Heading(1) => (ui::text_lg(), FontWeight::BOLD, theme.foreground),
-                BlockKind::Heading(2) => (ui::text_base(), FontWeight::BOLD, theme.foreground),
-                BlockKind::Heading(_) => (ui::text_base(), FontWeight::SEMIBOLD, theme.muted_foreground),
+                BlockKind::Heading(level) => (ui::heading(level), FontWeight::BOLD, theme.foreground),
                 BlockKind::Todo(true) | BlockKind::Quote => {
                     (ui::text_base(), FontWeight::NORMAL, theme.muted_foreground)
                 }
@@ -745,22 +988,63 @@ impl Render for NoteBlocks {
                     .text_size(size)
                     .font_weight(weight)
                     .text_color(color)
-                    .child(Textarea::new(s).appearance(false).text_size(size).text_color(color))
+                    .child(
+                        Textarea::new(s)
+                            .appearance(false)
+                            .text_size(size)
+                            .text_color(color)
+                            // The input's fixed 20px line would clip a heading and
+                            // shrink its caret.
+                            .when(matches!(b.kind, BlockKind::Heading(_)), |t| t.line_height(relative(1.25))),
+                    )
                     .into_any_element(),
                 Input::Code(s) => {
-                    let lang = match &b.kind {
-                        BlockKind::Code(l) if !l.is_empty() => Some(l.clone()),
-                        _ => None,
-                    };
+                    let copied = self.copied == Some(id);
                     v_flex()
                         .flex_1()
                         .min_w_0()
                         .p_3()
                         .rounded(px(10.))
                         .bg(theme.muted)
-                        .when_some(lang, |el, l| {
-                            el.child(div().text_size(ui::text_sm()).text_color(theme.muted_foreground).child(l))
-                        })
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().flex_1().children(b.lang.as_ref().map(|menu| {
+                                    let label = match &b.kind {
+                                        BlockKind::Code(t) if !t.is_empty() => language_label(&canonical(t)),
+                                        _ => match b.applied.as_str() {
+                                            "text" => "Plain text".to_owned(),
+                                            other => language_label(other),
+                                        },
+                                    };
+                                    let muted = theme.muted_foreground;
+                                    let hover = theme.accent;
+                                    div().child(
+                                        Combobox::new(menu)
+                                            .appearance(false)
+                                            .menu_width(px(200.))
+                                            .search_placeholder("Search language")
+                                            .render_trigger(move |_, _, _| {
+                                                h_flex()
+                                                    .h(px(28.))
+                                                    .px_2()
+                                                    .rounded(px(6.))
+                                                    .cursor_pointer()
+                                                    .text_size(rems(0.833))
+                                                    .text_color(muted)
+                                                    .hover(|s| s.bg(hover))
+                                                    .child(label.clone())
+                                            }),
+                                    )
+                                })))
+                                .child(
+                                    ui::pill(("copy-code", id))
+                                        .ghost()
+                                        .icon(if copied { IconName::Check } else { IconName::Copy })
+                                        .label(if copied { "Copied" } else { "Copy" })
+                                        .on_click(cx.listener(move |this, _, _, cx| this.copy_code(id, cx))),
+                                ),
+                        )
                         // Sized to its lines: the editor would otherwise scroll
                         // inside a fixed box and hide the code.
                         .child(Styled::h(
@@ -772,11 +1056,18 @@ impl Render for NoteBlocks {
                 Input::None => div().flex_1().py_3().child(div().h(px(1.)).bg(theme.muted)).into_any_element(),
             };
 
+            // The grip sits on the first line of its block.
+            let grip_h = match &b.kind {
+                BlockKind::Heading(level) => f32::from(ui::heading(*level).to_pixels(px(16.))) * 1.25 + 16.,
+                BlockKind::Divider => 25.,
+                _ => ROW_H,
+            };
+
             let slash_menu = self.slash.as_ref().filter(|s| s.block == id).map(|slash| {
                 let text = self.text(b, cx);
                 let items = commands(slash_query(&text).unwrap_or(""));
                 let selected = slash.selected;
-                div().absolute().top_full().left(px(24.)).child(deferred(
+                div().absolute().top_full().left(px(44.)).child(deferred(
                     v_flex()
                         .w(px(240.))
                         .p_1()
@@ -810,9 +1101,15 @@ impl Render for NoteBlocks {
             list = list.child(
                 h_flex()
                     .id(("block", id))
+                    .group(SharedString::from(format!("block-{id}")))
                     .relative()
                     .w_full()
                     .items_start()
+                    .drag_over::<BlockDrag>({
+                        let hint = theme.accent.opacity(0.4);
+                        move |style, _, _, _| style.bg(hint).rounded(px(8.))
+                    })
+                    .on_drop(cx.listener(move |this, drag: &BlockDrag, _, cx| this.move_block(drag.0, id, cx)))
                     .when(matches!(b.kind, BlockKind::Heading(1)), |el| el.mt_4())
                     .when(matches!(b.kind, BlockKind::Heading(2) | BlockKind::Heading(3)), |el| el.mt_2())
                     .capture_action(cx.listener(move |this, a: &Enter, window, cx| {
@@ -842,6 +1139,20 @@ impl Render for NoteBlocks {
                             cx.notify();
                         }
                     }))
+                    .child(
+                        h_flex()
+                            .id(("grip", id))
+                            .w(px(20.))
+                            .h(px(grip_h))
+                            .flex_none()
+                            .justify_center()
+                            .cursor_grab()
+                            .text_color(theme.muted_foreground)
+                            .opacity(0.)
+                            .group_hover(SharedString::from(format!("block-{id}")), |s| s.opacity(1.))
+                            .on_drag(BlockDrag(id), |_, _, _, cx| cx.new(|_| DragGhost))
+                            .child(Icon::new(IconName::Grip).size(px(14.))),
+                    )
                     .children(marker)
                     .child(body)
                     .children(slash_menu),
@@ -861,7 +1172,7 @@ impl Render for NoteBlocks {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockData, BlockKind, commands, parse, shortcut, slash_query, to_markdown};
+    use super::{BlockData, BlockKind, commands, detect, parse, shortcut, slash_query, to_markdown};
     use BlockKind::*;
 
     fn b(kind: BlockKind, text: &str) -> BlockData {
@@ -942,5 +1253,18 @@ mod tests {
         assert_eq!(slash_query("x/"), None);
         assert_eq!(commands("h").len(), 3);
         assert_eq!(commands("list").len(), 2); // "list" key + "Numbered list" label
+    }
+
+    #[test]
+    fn detects_code_language() {
+        assert_eq!(detect("fn main() {\n    let x = 1;\n}"), Some("rust"));
+        assert_eq!(detect("const a = (x) => x + 1;"), Some("javascript"));
+        assert_eq!(detect("let n: number = 1;\nconst s: string = 'a';"), Some("typescript"));
+        assert_eq!(detect("def f(x):\n    return x"), Some("python"));
+        assert_eq!(detect("<div class=\"a\">hi</div>"), Some("html"));
+        assert_eq!(detect("SELECT id FROM users"), Some("sql"));
+        assert_eq!(detect("{\"a\": 1}"), Some("json"));
+        assert_eq!(detect("npm install ayn"), Some("bash"));
+        assert_eq!(detect("just some words"), None);
     }
 }

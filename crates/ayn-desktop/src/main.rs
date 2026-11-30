@@ -1,6 +1,7 @@
 mod app;
 mod editor;
 mod favicon;
+mod keys;
 mod net;
 mod blocks;
 mod store;
@@ -75,18 +76,7 @@ fn main() -> anyhow::Result<()> {
         }
         install_theme(cx);
 
-        cx.bind_keys([
-            KeyBinding::new("ctrl-n", NewItem, None),
-            KeyBinding::new("ctrl-k", FocusSearch, None),
-            KeyBinding::new("ctrl-1", ShowNotes, None),
-            KeyBinding::new("ctrl-2", ShowLinks, None),
-            KeyBinding::new("ctrl-3", ShowSnippets, None),
-            KeyBinding::new("ctrl-4", ShowPrompts, None),
-            KeyBinding::new("ctrl-shift-s", SyncNow, None),
-            KeyBinding::new("escape", Back, Some("AynApp")),
-            KeyBinding::new("ctrl-b", ToggleSidebar, None),
-            KeyBinding::new("ctrl-shift-l", ToggleTheme, None),
-        ]);
+        keys::bind_all(cx, &keys::load(&store));
 
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions { title: Some("ayn".into()), ..Default::default() }),

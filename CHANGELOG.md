@@ -11,6 +11,31 @@ commit `vX.Y.Z`. The desktop app shows the version in Settings.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-30
+
+### Added
+
+- Notes: drag a block by its six-dot grip to reorder it; code blocks have a
+  Copy button.
+- Settings: every keyboard shortcut can be changed or reset.
+- Deleting an item asks for confirmation first.
+- Tags show as small chips with a colour dot unique to each tag, and a
+  "+ Add tags" button.
+- Code blocks: language menu (searchable, like Notion), automatic language
+  detection, Notion-style syntax colours.
+
+### Changed
+
+- Prompt cards in the list show the prompt text (wrapped, up to 8 lines);
+  title and tags sit under the card with a Copy button on the right.
+- Note headings use the 1.2 type scale (2.986, 2.488, 2.074 rem).
+- Delete uses the Reicon Trash6 outline icon; the Back button lines up with
+  the page content.
+
+### Fixed
+
+- The caret in the note title matches the title size.
+
 ## [0.1.0] - 2026-11-30
 
 First version: a local-first desktop app with an optional sync server.
@@ -41,5 +66,6 @@ First version: a local-first desktop app with an optional sync server.
     golden-ratio type scale, motion that honours the OS reduced-motion
     setting.
 
-[Unreleased]: https://github.com/adriancosmas/ayn/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/adriancosmas/ayn/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/adriancosmas/ayn/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/adriancosmas/ayn/releases/tag/v0.1.0

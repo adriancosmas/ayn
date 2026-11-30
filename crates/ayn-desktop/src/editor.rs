@@ -83,6 +83,8 @@ pub struct ItemEditor {
     last_saved: Item,
     save_error: Option<SharedString>,
     copied: Option<usize>,
+    /// Delete confirmation dialog is showing.
+    confirm_delete: bool,
     /// Fetched page title waiting for a window to apply it.
     pending_title: Option<String>,
     save_task: Option<Task<()>>,
@@ -229,6 +231,7 @@ impl ItemEditor {
             last_saved: item,
             save_error: None,
             copied: None,
+            confirm_delete: false,
             pending_title: None,
             save_task: None,
             _subs: subs,
@@ -417,6 +420,7 @@ impl ItemEditor {
     }
 
     fn delete(&mut self, cx: &mut Context<Self>) {
+        self.confirm_delete = false;
         self.save_task = None;
         match self.store.delete(self.id) {
             Ok(()) => cx.emit(EditorEvent::Deleted(self.id)),
@@ -563,27 +567,26 @@ impl Render for ItemEditor {
             self.schedule_save(cx);
         }
         let theme = cx.theme().clone();
-
-        let header = h_flex()
-            .gap_2()
-            .px_6()
-            .pt_5()
-            .child(
-                div().flex_1().font_weight(FontWeight::BOLD).child(
-                    // 60px frame: the xl title (41.9px) needs more than the default 32px.
-                    Styled::h(
-                        Input::new(&self.title).appearance(false).text_size(ui::text_xl()).aria_label("Title"),
-                        px(60.),
-                    ),
-                ),
-            )
-            .child(
-                ui::icon_pill("delete")
-                    .ghost()
-                    .icon(IconName::Trash)
-                    .tooltip("Delete")
-                    .on_click(cx.listener(|this, _, _, cx| this.delete(cx))),
-            );
+        let delete = ui::icon_pill("delete")
+            .ghost()
+            .icon(IconName::Trash)
+            .tooltip("Delete")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.confirm_delete = true;
+                cx.notify();
+            }));
+        let title_input = div().flex_1().font_weight(FontWeight::BOLD).child(
+            // 60px frame and a 1.25 line: the input's own 20px line would
+            // draw a caret far shorter than the xl title.
+            Styled::h(
+                Input::new(&self.title)
+                    .appearance(false)
+                    .text_size(ui::text_xl())
+                    .line_height(relative(1.25))
+                    .aria_label("Title"),
+                px(60.),
+            ),
+        );
 
         let body: AnyElement = match &self.fields {
             Fields::Note { blocks, scroll } => self.render_note(blocks.clone(), scroll),
@@ -592,20 +595,100 @@ impl Render for ItemEditor {
             Fields::Prompt { .. } => self.render_prompt(&theme, window, cx),
         };
 
-        let tag_row = div().px_6().pb_4().max_w(px(560.)).child(self.render_tags(cx));
+        let tags = self.render_tags(cx);
+        let content = {
+            let tag_width = if matches!(self.fields, Fields::Note { .. }) { px(720.) } else { px(560.) };
+            v_flex()
+                .size_full()
+                .child(h_flex().gap_2().px_6().pt_5().child(title_input).child(delete))
+                .child(div().px_6().pt_2().pb_4().max_w(tag_width).child(tags))
+                .child(div().flex_1().min_h_0().child(body))
+        };
 
         v_flex()
+            .relative()
             .size_full()
-            .child(header)
-            .child(tag_row)
-            .child(div().flex_1().min_h_0().child(body))
+            .child(content)
             .when_some(self.save_error.clone(), |el, err| {
                 el.child(div().px_6().py_2().text_size(ui::text_base()).text_color(theme.danger).child(err))
             })
+            .when(self.confirm_delete, |el| el.child(self.render_confirm_delete(&theme, cx)))
     }
 }
 
 impl ItemEditor {
+    fn kind_name(&self) -> &'static str {
+        match self.last_saved {
+            Item::Note(_) => "note",
+            Item::Bookmark(_) => "link",
+            Item::Snippet(_) => "snippet",
+            Item::Prompt(_) => "prompt",
+        }
+    }
+
+    /// Modal over the item card: deleting needs a second, explicit click.
+    fn render_confirm_delete(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let kind = self.kind_name();
+        div()
+            .id("confirm-delete")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .bg(theme.background.opacity(0.7))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.confirm_delete = false;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("confirm-delete-card")
+                    .w(px(360.))
+                    .p_5()
+                    .gap_4()
+                    .rounded(px(16.))
+                    .bg(theme.popover)
+                    .shadow_lg()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(ui::text_lg())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("Delete this {kind}?")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui::text_base())
+                                    .text_color(theme.muted_foreground)
+                                    .child("It is removed from this device and from synced devices. This cannot be undone."),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(ui::pill("cancel-delete").ghost().label("Cancel").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.confirm_delete = false;
+                                    cx.notify();
+                                },
+                            )))
+                            .child(
+                                ui::pill("confirm-delete-button")
+                                    .danger()
+                                    .icon(IconName::Trash)
+                                    .label("Delete")
+                                    .on_click(cx.listener(|this, _, _, cx| this.delete(cx))),
+                            ),
+                    ),
+            )
+    }
+
     fn render_note(&self, blocks: Entity<NoteBlocks>, scroll: &ScrollHandle) -> AnyElement {
         div()
             .id("note-scroll")
@@ -624,10 +707,31 @@ impl ItemEditor {
         let known = self.known_tags.clone();
         let editor = cx.entity().downgrade();
         Combobox::new(&self.tags)
-            .icon(Icon::new(IconName::Tag))
+            .appearance(false)
             .placeholder("Add tags")
             .search_placeholder("Find or create a tag")
-            .cleanable(true)
+            // Selected tags as dot chips, then the add button; any click opens
+            // the list to pick, remove or create tags.
+            .render_trigger(|trigger, _, cx| {
+                let theme = cx.theme().clone();
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(trigger.selection().iter().map(|(_, tag)| ui::tag_chip(tag.clone(), &theme)))
+                    .child(
+                        h_flex()
+                            .h(px(26.))
+                            .px_2p5()
+                            .gap_1p5()
+                            .rounded(px(999.))
+                            .cursor_pointer()
+                            .text_size(rems(0.833))
+                            .text_color(theme.muted_foreground)
+                            .hover(|s| s.bg(theme.muted))
+                            .child(Icon::new(IconName::Plus).size(px(12.)))
+                            .child("Add tags"),
+                    )
+            })
             // The footer renders while the combobox state is mid-update, so it
             // cannot read the search text; the click handler reads it instead.
             .footer(move |_, cx| {

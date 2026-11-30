@@ -28,3 +28,21 @@
 - [x] notes only show preview when user type, no show preview when user not focus
 - [x] add tags with combobox component
 - [x] create changelog & versioning (add version app in setting too) then commit and push
+- [x] codeblock text is not highlighted and no copy button
+- [x] add drag and drop in left side 6 circle like notion
+- [x] change keyboard shortcut content.
+- [x] allow user to customize keyboard shortcut too
+- [x] adjust and fix back button
+- [x] prompt page show the title & tags below the card and copy prompt button in the right side
+- [x] fix the tags display in notes
+- [x] change delete icon to this [https://reicon.dev/icon/trash6?weight=outline&q=trash](https://reicon.dev/icon/trash6?weight=outline&q=trash)
+- [x] add confirm dialog when delete something
+- [x] heading size is not correct
+- [x] fix cursor height in notes title (/var/folders/3p/5qrp907d5xj7zc3rvy0mnzvc0000gn/T/orca-drops-501/orca-drop-Kn3oJt/Screenshot 2026-11-30 at 21.38.08.png) 1 rem = 16px
+- [x] add space between note title with tags
+- [x] make the tags size smaller
+- [x] make the 6 dots to drag and drog align center
+- [x] code block highlight like notion
+- [x] auto detect codeblock
+- [x] can select language code block like notion
+- [x] revert the prompt page

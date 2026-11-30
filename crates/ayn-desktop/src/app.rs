@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::editor::{EditorEvent, ItemEditor};
 use crate::net::{self, SyncConfig, SyncReport};
+use crate::keys;
 use crate::store::Store;
 use crate::{
     Back, FocusSearch, NewItem, ShowLinks, ShowNotes, ShowPrompts, ShowSnippets, SyncNow,
@@ -30,10 +31,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SYNC_EVERY: Duration = Duration::from_secs(60);
 
 const KINDS: [(Kind, &str, &str, IconName); 4] = [
-    (Kind::Note, "Notes", "ctrl-1", IconName::NotebookPen),
-    (Kind::Bookmark, "Links", "ctrl-2", IconName::Bookmark),
-    (Kind::Snippet, "Snippets", "ctrl-3", IconName::CodeXml),
-    (Kind::Prompt, "Prompts", "ctrl-4", IconName::MessageSquareText),
+    (Kind::Note, "Notes", "notes", IconName::NotebookPen),
+    (Kind::Bookmark, "Links", "links", IconName::Bookmark),
+    (Kind::Snippet, "Snippets", "snippets", IconName::CodeXml),
+    (Kind::Prompt, "Prompts", "prompts", IconName::MessageSquareText),
 ];
 
 fn label(kind: Kind) -> &'static str {
@@ -74,7 +75,14 @@ pub struct AppView {
     settings_open: bool,
     /// Keyboard shortcuts on (Settings). Off: they do nothing and their hints hide.
     shortcuts: bool,
+    /// Current keys per shortcut id (default or the user's choice).
+    keys: HashMap<&'static str, String>,
+    /// Shortcut waiting for its new keys (Settings).
+    recording: Option<&'static str>,
+    key_error: Option<SharedString>,
     hovered: Option<Hover>,
+    /// Prompt whose Copy button shows "Copied".
+    copied: Option<Uuid>,
     focus: FocusHandle,
     _editor_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
@@ -96,6 +104,7 @@ impl AppView {
 
         let sidebar_collapsed = store.pref("sidebar").as_deref() == Some("collapsed");
         let shortcuts = store.pref("shortcuts").as_deref() != Some("off");
+        let store_keys = store.clone();
         let mut this = Self {
             store,
             sync_state: if sync.is_some() { SyncState::Done(Instant::now(), SyncReport::default()) } else { SyncState::Off },
@@ -111,7 +120,11 @@ impl AppView {
             sidebar_collapsed,
             settings_open: false,
             shortcuts,
+            keys: keys::load(&store_keys),
+            recording: None,
+            key_error: None,
             hovered: None,
+            copied: None,
             focus,
             _editor_sub: None,
             _subs: subs,
@@ -438,8 +451,77 @@ impl AppView {
     }
 
     /// Key hint, shown only while shortcuts are on.
-    fn hint(&self, keys: &'static str) -> Option<Kbd> {
-        self.shortcuts.then(|| ui::kbd(keys))
+    fn hint(&self, id: &str) -> Option<Kbd> {
+        self.shortcuts.then(|| ui::kbd(&self.keys[id]))
+    }
+
+    /// Shortcuts act only when enabled and not waiting for new keys.
+    fn live(&self) -> bool {
+        self.shortcuts && self.recording.is_none()
+    }
+
+    fn start_recording(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.recording = Some(id);
+        self.key_error = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn set_keys(&mut self, id: &'static str, new: String, cx: &mut Context<Self>) {
+        let Some(sc) = keys::find(id) else { return };
+        let old = self.keys[id].clone();
+        keys::rebind(cx, sc, &old, &new);
+        self.store.set_pref(&format!("key.{id}"), &new);
+        self.keys.insert(id, new);
+        self.recording = None;
+        self.key_error = None;
+        cx.notify();
+    }
+
+    /// While recording, the next key press becomes the shortcut.
+    fn record_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(id) = self.recording else { return };
+        let m = ev.keystroke.modifiers;
+        let plain = !(m.control || m.alt || m.platform || m.function);
+        if ev.keystroke.key == "escape" && plain && !m.shift {
+            self.recording = None;
+            self.key_error = None;
+            cx.notify();
+            return;
+        }
+        if plain && id != "back" {
+            self.key_error = Some("Hold Ctrl, Alt or Cmd together with a key.".into());
+            cx.notify();
+            return;
+        }
+        let new = keys::spell(ev);
+        if let Some(other) = keys::SHORTCUTS.iter().find(|s| s.id != id && self.keys[s.id] == new) {
+            self.key_error = Some(format!("Already used by “{}”. Pick other keys.", other.label).into());
+            cx.notify();
+            return;
+        }
+        self.set_keys(id, new, cx);
+    }
+
+    /// Copy a prompt from the grid: variables with a default are filled in, the
+    /// rest stay as `{{name}}` for the item view to fill.
+    fn copy_prompt(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(Item::Prompt(p)) = self.records.iter().find(|r| r.id == id).map(|r| &r.item) else { return };
+        let text = ayn_core::prompt::render(&p.body, &HashMap::new()).unwrap_or_else(|_| p.body.clone());
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied = Some(id);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            this.update(cx, |this, cx| {
+                if this.copied == Some(id) {
+                    this.copied = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn set_hover(&mut self, target: Hover, on: bool, cx: &mut Context<Self>) {
@@ -463,6 +545,8 @@ impl AppView {
         let sub = subtitle(item);
         let body = preview(item);
         let mono = matches!(item, Item::Snippet(_) | Item::Prompt(_));
+        // A prompt card shows the prompt text only; title, tags and Copy sit under it.
+        let is_prompt = matches!(item, Item::Prompt(_));
         let hovered = self.hovered == Some(Hover::Card(id));
 
         // Hover lifts the card 3px and lightens it; both ease in and out.
@@ -502,7 +586,7 @@ impl AppView {
             .bg(bg)
             .cursor_pointer()
             .active(|s| s.opacity(0.85))
-            .child(
+            .when(!is_prompt, |el| el.child(
                 h_flex().gap_2().children(icon).child(
                     div()
                         .flex_1()
@@ -511,8 +595,8 @@ impl AppView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(display_title(item)),
                 ),
-            )
-            .when(!sub.is_empty() && !matches!(item, Item::Note(_)), |el| {
+            ))
+            .when(!sub.is_empty() && !is_prompt && !matches!(item, Item::Note(_)), |el| {
                 el.child(div().text_size(ui::text_sm()).text_color(theme.muted_foreground).truncate().child(sub))
             })
             .child(
@@ -523,15 +607,16 @@ impl AppView {
                     .text_size(ui::text_base())
                     .text_color(theme.muted_foreground)
                     .when(mono, |el| el.font_family(theme.mono_font_family.clone()))
-                    // One truncated row per line, so the card never shows half a
-                    // line.
-                    .children(
-                        body.lines()
-                            .take(4)
-                            .map(|l| div().truncate().child(l.to_owned())),
-                    ),
+                    .map(|el| if is_prompt {
+                        // Prompts are long: wrap the text and cut after whole lines.
+                        el.child(div().text_size(rems(0.833)).line_clamp(8).text_ellipsis().child(body.clone()))
+                    } else {
+                        // One truncated row per line, so the card never shows half a
+                        // line.
+                        el.children(body.lines().take(4).map(|l| div().truncate().child(l.to_owned())))
+                    }),
             )
-            .when(!vars.is_empty(), |el| {
+            .when(!vars.is_empty() && !is_prompt, |el| {
                 let chips: Vec<String> = vars.iter().map(|v| format!("{{{{{v}}}}}")).collect();
                 el.child(
                     div()
@@ -544,6 +629,46 @@ impl AppView {
             })
             .on_hover(cx.listener(move |this, on: &bool, _, cx| this.set_hover(Hover::Card(id), *on, cx)))
             .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
+    }
+
+    /// Prompt in the grid: the card, then title and tags under it and Copy on
+    /// the right.
+    fn prompt_tile(
+        &self,
+        id: Uuid,
+        p: &Prompt,
+        card: AnyElement,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let copied = self.copied == Some(id);
+        let title = display_title(&Item::Prompt(p.clone()));
+        v_flex()
+            .gap_2()
+            .child(card)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .px_1()
+                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(
+                        ui::pill(SharedString::from(format!("copy-{id}")))
+                            .ghost()
+                            .icon(if copied { IconName::Check } else { IconName::Copy })
+                            .label(if copied { "Copied" } else { "Copy" })
+                            .on_click(cx.listener(move |this, _, _, cx| this.copy_prompt(id, cx))),
+                    ),
+            )
+            .when(!p.tags.is_empty(), |el| {
+                el.child(
+                    h_flex()
+                        .gap_1p5()
+                        .px_1()
+                        .overflow_hidden()
+                        .children(p.tags.iter().take(3).map(|t| ui::tag_chip(t.clone().into(), theme))),
+                )
+            })
+            .into_any_element()
     }
 
     /// Full-width sidebar action (theme, sync), shaped and animated like the
@@ -675,7 +800,7 @@ impl AppView {
             "theme",
             if dark { IconName::Sun } else { IconName::Moon },
             if dark { "Light mode" } else { "Dark mode" },
-            self.hint("ctrl-shift-l"),
+            self.hint("theme"),
             labels,
             false,
             false,
@@ -691,7 +816,7 @@ impl AppView {
                 "sync",
                 IconName::RefreshCw,
                 if failed { "Retry sync" } else { "Sync now" },
-                self.hint("ctrl-shift-s"),
+                self.hint("sync"),
                 labels,
                 false,
                 matches!(self.sync_state, SyncState::Running),
@@ -749,7 +874,7 @@ impl AppView {
         // multi-line inputs.
         let search_input = Input::new(&self.search)
             .prefix(div().pr_2().child(Icon::new(IconName::Search)))
-            .when_some(self.hint("ctrl-k"), |el, k| el.suffix(k))
+            .when_some(self.hint("search"), |el, k| el.suffix(k))
             .cleanable(true)
             .focus_bordered(false)
             .rounded(px(999.))
@@ -765,7 +890,7 @@ impl AppView {
                     .px_5()
                     .icon(IconName::Plus)
                     .label("New")
-                    .children(self.hint("ctrl-n"))
+                    .children(self.hint("new"))
                     .on_click(cx.listener(|this, _, window, cx| this.new_item(window, cx))),
             );
 
@@ -779,7 +904,11 @@ impl AppView {
         } else {
             let mut cards = Vec::with_capacity(visible.len());
             for rec in &visible {
-                cards.push(self.render_card(rec, theme, window, cx).into_any_element());
+                let card = self.render_card(rec, theme, window, cx).into_any_element();
+                cards.push(match &rec.item {
+                    Item::Prompt(p) => self.prompt_tile(rec.id, p, card, theme, cx),
+                    _ => card,
+                });
             }
             // pt leaves room for the hover lift so the top row never clips.
             div().grid().grid_cols(cols).gap_4().pt_1().pb_6().children(cards).into_any_element()
@@ -807,13 +936,14 @@ impl AppView {
             .size_full()
             .max_w(px(CONTENT_MAX_W + 48.))
             .mx_auto()
+            .px_6()
             .child(
                 h_flex().pt_1().child(
                     ui::pill("back")
                         .ghost()
                         .icon(IconName::ArrowLeft)
-                        .label(label(self.kind))
-                        .children(self.hint("escape"))
+                        .label("Back")
+                        .children(self.hint("back"))
                         .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
                 ),
             )
@@ -834,7 +964,7 @@ impl AppView {
 
 impl AppView {
     fn render_settings(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let row = h_flex()
+        let toggle = h_flex()
             .gap_6()
             .p_5()
             .rounded(px(16.))
@@ -846,9 +976,7 @@ impl AppView {
                     .gap_1()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Keyboard shortcuts"))
                     .child(div().text_color(theme.muted_foreground).child(
-                        "Ctrl+1 to Ctrl+4 switch sections, Ctrl+N creates, Ctrl+K searches, Esc goes back, \
-                         Ctrl+B folds the sidebar, Ctrl+Shift+L switches theme. Turn them off if they \
-                         clash with other apps; typing in fields is not affected.",
+                        "Turn them off if they clash with other apps. Typing in fields is not affected.",
                     )),
             )
             .child(
@@ -857,6 +985,55 @@ impl AppView {
                     .accessibility_label("Keyboard shortcuts")
                     .on_click(cx.listener(|this, on: &bool, _, cx| this.set_shortcuts(*on, cx)))),
             );
+
+        let mut list = v_flex().p_2().rounded(px(16.)).bg(theme.colors.list);
+        for sc in keys::SHORTCUTS.iter() {
+            let id = sc.id;
+            let recording = self.recording == Some(id);
+            let changed = self.keys[id] != sc.default;
+            list = list.child(
+                h_flex()
+                    .h(px(52.))
+                    .px_3()
+                    .gap_3()
+                    .child(div().flex_1().min_w_0().child(sc.label))
+                    .child(if recording {
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child("Press the new keys, Esc cancels")
+                            .into_any_element()
+                    } else {
+                        ui::kbd(&self.keys[id]).into_any_element()
+                    })
+                    .when(changed && !recording, |el| {
+                        el.child(
+                            ui::pill(("reset-key", sc.id.len() + id.as_ptr() as usize))
+                                .ghost()
+                                .label("Reset")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(sc) = keys::find(id) {
+                                        this.set_keys(id, sc.default.to_owned(), cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .child(
+                        ui::pill(("change-key", id.as_ptr() as usize))
+                            .ghost()
+                            .label(if recording { "Cancel" } else { "Change" })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.recording == Some(id) {
+                                    this.recording = None;
+                                    this.key_error = None;
+                                    cx.notify();
+                                } else {
+                                    this.start_recording(id, window, cx);
+                                }
+                            })),
+                    ),
+            );
+        }
+
         let page = v_flex()
             .relative()
             .size_full()
@@ -866,18 +1043,25 @@ impl AppView {
             .gap_5()
             .child(div().text_size(ui::text_xl()).font_weight(FontWeight::SEMIBOLD).child("Settings"))
             .child(
-                v_flex()
-                    .max_w(px(720.))
-                    .gap_3()
-                    .child(row)
-                    .child(
-                        h_flex()
-                            .p_5()
-                            .rounded(px(16.))
-                            .bg(theme.colors.list)
-                            .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Version"))
-                            .child(div().text_color(theme.muted_foreground).child(format!("ayn {VERSION}"))),
-                    ),
+                div().id("settings-scroll").flex_1().min_h_0().overflow_y_scroll().child(
+                    v_flex()
+                        .max_w(px(720.))
+                        .gap_3()
+                        .pb_6()
+                        .child(toggle)
+                        .child(list)
+                        .when_some(self.key_error.clone(), |el, e| {
+                            el.child(div().px_2().text_color(theme.danger).child(e))
+                        })
+                        .child(
+                            h_flex()
+                                .p_5()
+                                .rounded(px(16.))
+                                .bg(theme.colors.list)
+                                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Version"))
+                                .child(div().text_color(theme.muted_foreground).child(format!("ayn {VERSION}"))),
+                        ),
+                ),
             );
         ui::enter(page, "settings", cx)
     }
@@ -905,13 +1089,19 @@ impl Render for AppView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if this.recording.is_some() {
+                    this.record_key(ev, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &NewItem, window, cx| {
-                if this.shortcuts {
+                if this.live() {
                     this.new_item(window, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                if !this.shortcuts {
+                if !this.live() {
                     return;
                 }
                 this.close_detail(cx);
@@ -919,42 +1109,42 @@ impl Render for AppView {
                 this.search.update(cx, |s, cx| s.focus(window, cx))
             }))
             .on_action(cx.listener(|this, _: &Back, _, cx| {
-                if this.shortcuts {
+                if this.live() {
                     this.close_detail(cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleTheme, window, cx| {
-                if this.shortcuts {
+                if this.live() {
                     this.toggle_theme(window, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                if this.shortcuts {
+                if this.live() {
                     this.toggle_sidebar(cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &ShowNotes, w, cx| {
-                if this.shortcuts {
+                if this.live() {
                     this.show_kind(Kind::Note, w, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &ShowLinks, w, cx| {
-                if this.shortcuts {
+                if this.live() {
                     this.show_kind(Kind::Bookmark, w, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &ShowSnippets, w, cx| {
-                if this.shortcuts {
+                if this.live() {
                     this.show_kind(Kind::Snippet, w, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &ShowPrompts, w, cx| {
-                if this.shortcuts {
+                if this.live() {
                     this.show_kind(Kind::Prompt, w, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &SyncNow, _, cx| {
-                if this.shortcuts {
+                if this.live() {
                     this.start_sync(cx)
                 }
             }))

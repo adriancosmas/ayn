@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use gpui_kit::base::motion::{Interpolate, Transition, transition};
-use gpui_kit::component::IconNamed;
+use gpui_kit::component::{IconNamed, Theme, h_flex};
 use gpui_kit::component::button::{Button, ButtonRounded};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::*;
@@ -22,6 +22,7 @@ pub fn text_sm() -> Rems {
 pub fn text_base() -> Rems {
     rems(1.)
 }
+#[allow(dead_code)]
 pub fn text_lg() -> Rems {
     rems(1.618)
 }
@@ -43,6 +44,15 @@ pub fn text_4xl() -> Rems {
 #[allow(dead_code)]
 pub fn text_5xl() -> Rems {
     rems(17.942)
+}
+
+/// Heading sizes in notes (minor-third scale, 1rem = 16px).
+pub fn heading(level: u8) -> Rems {
+    match level {
+        1 => rems(2.986),
+        2 => rems(2.488),
+        _ => rems(2.074),
+    }
 }
 
 // ---- icons ----------------------------------------------------------------
@@ -70,12 +80,14 @@ pub enum IconName {
     PanelLeftClose,
     PanelLeftOpen,
     Settings,
+    #[allow(dead_code)]
     Tag,
     NotebookPenFilled,
     BookmarkFilled,
     CodeXmlFilled,
     MessageSquareTextFilled,
     SettingsFilled,
+    Grip,
 }
 
 impl IconName {
@@ -106,6 +118,7 @@ impl IconName {
             Self::CodeXmlFilled => "code-filled",
             Self::MessageSquareTextFilled => "prompt-filled",
             Self::SettingsFilled => "settings-filled",
+            Self::Grip => "grip",
         }
     }
 
@@ -147,8 +160,32 @@ icon_files!(
     "notes", "bookmark", "code", "prompt", "trash", "refresh", "external", "file-plus",
     "copy", "check", "close", "plus", "search", "arrow-left", "sun", "moon",
     "sidebar-close", "sidebar-open", "settings", "tag", "notes-filled", "bookmark-filled",
-    "code-filled", "prompt-filled", "settings-filled",
+    "code-filled", "prompt-filled", "settings-filled", "grip",
 );
+
+// ---- tags -------------------------------------------------------------------
+
+/// Stable colour per tag name, so a tag keeps its dot everywhere.
+pub fn tag_color(name: &str, dark: bool) -> Hsla {
+    // FNV-1a over the lowercase name, spread over the hue wheel.
+    let hash = name.to_lowercase().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    hsla((hash % 360) as f32 / 360., 0.7, if dark { 0.62 } else { 0.45 }, 1.)
+}
+
+/// Small pill with the tag's own colour dot.
+pub fn tag_chip(name: SharedString, theme: &Theme) -> Div {
+    let dot = tag_color(&name, theme.mode.is_dark());
+    h_flex()
+        .h(px(26.))
+        .px_2p5()
+        .gap_1p5()
+        .flex_none()
+        .rounded(px(999.))
+        .bg(theme.muted)
+        .text_size(rems(0.833))
+        .child(div().size(px(6.)).rounded_full().bg(dot))
+        .child(name)
+}
 
 // ---- controls ---------------------------------------------------------------
 
@@ -168,8 +205,8 @@ pub fn icon_pill(id: impl Into<ElementId>) -> Button {
 }
 
 /// Keyboard hint, e.g. `kbd("ctrl-k")`.
-pub fn kbd(keys: &'static str) -> Kbd {
-    Kbd::new(Keystroke::parse(keys).expect("valid keystroke literal"))
+pub fn kbd(keys: &str) -> Kbd {
+    Kbd::new(Keystroke::parse_with_os(keys, OperatingSystem::Mac).expect("valid keystroke"))
 }
 
 // ---- motion -----------------------------------------------------------------
@@ -247,10 +284,10 @@ mod tests {
             NotebookPen, Bookmark, CodeXml, MessageSquareText, Trash, RefreshCw, ExternalLink,
             FilePlus, Copy, Check, X, Plus, Search, ArrowLeft, Sun, Moon, PanelLeftClose,
             PanelLeftOpen, Settings, Tag, NotebookPenFilled, BookmarkFilled, CodeXmlFilled,
-            MessageSquareTextFilled, SettingsFilled,
+            MessageSquareTextFilled, SettingsFilled, Grip,
         ] {
             assert!(icon_svg(&icon.path()).is_some(), "{icon:?}");
         }
-        assert_eq!(ICON_FILES.len(), 25);
+        assert_eq!(ICON_FILES.len(), 26);
     }
 }
