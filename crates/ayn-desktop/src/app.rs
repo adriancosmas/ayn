@@ -1,6 +1,6 @@
 //! Window shell: collapsible sidebar, card grid per section, item panel.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,7 @@ use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme, Icon, Theme, ThemeMode, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, Selectable, Theme, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use uuid::Uuid;
@@ -18,7 +18,11 @@ use uuid::Uuid;
 use crate::editor::{EditorEvent, ItemEditor};
 use crate::net::{self, SyncConfig, SyncReport};
 use crate::keys;
+use crate::preview::{self, Previews};
+use crate::quicknote::{self, QuickNote};
 use crate::store::Store;
+use crate::system;
+use crate::update;
 use crate::{
     Back, FocusSearch, NewItem, ShowLinks, ShowNotes, ShowPrompts, ShowSnippets, SyncNow,
     ToggleSidebar, ToggleTheme, favicon, ui,
@@ -49,6 +53,15 @@ enum Hover {
     Action(&'static str),
 }
 
+/// Result of the GitHub Releases check.
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(update::Available),
+    Failed(SharedString),
+}
+
 enum SyncState {
     Off,
     Running,
@@ -66,6 +79,19 @@ pub struct AppView {
     search: Entity<InputState>,
     selected: Option<Uuid>,
     editor: Option<Entity<ItemEditor>>,
+    /// The card grid's scroll area; previews hide when their card is partly out of it.
+    grid_scroll: ScrollHandle,
+    _preview_listener: Task<()>,
+    _preview_creator: Task<()>,
+    /// ayn is registered to start at sign-in (Settings).
+    start_at_login: bool,
+    /// Quick note shortcut on (Settings) and its registration.
+    quick_note_on: bool,
+    hotkey: Option<system::Hotkey>,
+    system_error: Option<SharedString>,
+    quick_window: Option<WindowHandle<QuickNote>>,
+    quick_saved: async_channel::Sender<()>,
+    _system_tasks: Vec<Task<()>>,
     error: Option<SharedString>,
     /// Set when a pull changed the open record; reopened on next render,
     /// where a window is available.
@@ -82,15 +108,73 @@ pub struct AppView {
     key_error: Option<SharedString>,
     hovered: Option<Hover>,
     /// Prompt whose Copy button shows "Copied".
-    copied: Option<Uuid>,
+    /// Which copy button just fired: (record, button slot), for its "Copied" state.
+    copied: Option<(Uuid, u8)>,
+    /// Snippet cards whose code stage is switched to light.
+    light_stages: HashSet<Uuid>,
     focus: FocusHandle,
     _editor_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
     _sync_loop: Option<Task<()>>,
+    update: UpdateState,
+    /// Check GitHub for a newer release at launch (Settings).
+    auto_update_check: bool,
+    /// Set after the app was updated: show "What's new in vX" once.
+    updated_to: Option<String>,
 }
 
 impl AppView {
-    pub fn new(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Store,
+        preview_messages: async_channel::Receiver<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let auto_update_check = store.pref("update_check").as_deref() != Some("off");
+        let quick_note_on = system::SUPPORTED && store.pref("quick_note").as_deref() != Some("off");
+        let (hotkey, hotkey_error) = if quick_note_on {
+            match system::Hotkey::register() {
+                Ok(h) => (Some(h), None),
+                Err(e) => (None, Some(SharedString::from(format!("{e:#}")))),
+            }
+        } else {
+            (None, None)
+        };
+        let (quick_saved, quick_saved_rx) = async_channel::unbounded::<()>();
+        let system_tasks = vec![
+            // Global shortcut: poll for presses and open the quick note window.
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.hotkey.as_ref().is_some_and(|h| h.pressed()) {
+                        this.quick_window =
+                            quicknote::open(this.quick_window, this.store.clone(), this.quick_saved.clone(), cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }),
+            // A quick note was saved: refresh the list if Notes is showing.
+            cx.spawn(async move |this, cx| {
+                while quick_saved_rx.recv().await.is_ok() {
+                    let alive = this.update(cx, |this, cx| {
+                        if this.kind == Kind::Note && this.editor.is_none() {
+                            this.reload(cx);
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            }),
+        ];
+        // First launch of a newer version: remember it and offer release notes.
+        let updated_to = match store.pref("last_version") {
+            Some(last) if update::is_newer(update::CURRENT, &last) => Some(update::CURRENT.to_owned()),
+            _ => None,
+        };
+        store.set_pref("last_version", update::CURRENT);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let subs = vec![cx.subscribe_in(&search, window, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -115,6 +199,44 @@ impl AppView {
             search,
             selected: None,
             editor: None,
+            grid_scroll: ScrollHandle::new(),
+            // Create queued preview web views when input is quiet, then redraw
+            // so their stages place them.
+            _preview_creator: {
+                let handle = window.window_handle();
+                cx.spawn(async move |_, cx| loop {
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    let alive = cx.update_window(handle, |_, window, cx| {
+                        let host = Previews::get(cx).host;
+                        if host.borrow_mut().create_pending(window, 2) {
+                            window.refresh();
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                })
+            },
+            // A detail preview's expand button asks the open editor to fill the panel.
+            _preview_listener: cx.spawn(async move |this, cx| {
+                while let Ok((key, message)) = preview_messages.recv().await {
+                    if let Some(line) = message.strip_prefix("log:") {
+                        eprintln!("preview {key}: {line}");
+                        continue;
+                    }
+                    if message != "expand" || !key.starts_with("detail-") {
+                        continue;
+                    }
+                    let alive = this.update(cx, |this, cx| {
+                        if let Some(ed) = &this.editor {
+                            ed.update(cx, |ed, cx| ed.toggle_preview_expanded(cx));
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            }),
             error: None,
             pending_reopen: None,
             sidebar_collapsed,
@@ -125,12 +247,27 @@ impl AppView {
             key_error: None,
             hovered: None,
             copied: None,
+            light_stages: HashSet::new(),
             focus,
             _editor_sub: None,
             _subs: subs,
             _sync_loop: None,
+            update: UpdateState::Idle,
+            start_at_login: system::start_at_login(),
+            quick_note_on,
+            hotkey,
+            system_error: hotkey_error,
+            quick_window: None,
+            quick_saved,
+            _system_tasks: system_tasks,
+            auto_update_check,
+            updated_to,
         };
         this.reload(cx);
+        this.refresh_library(cx);
+        if this.auto_update_check {
+            this.check_update(cx);
+        }
         if this.sync.is_some() {
             this._sync_loop = Some(cx.spawn(async move |this, cx| loop {
                 if this.update(cx, |this, cx| this.start_sync(cx)).is_err() {
@@ -156,10 +293,31 @@ impl AppView {
                     .collect();
                 self.records = records;
                 self.error = None;
+                // Sync can bring new snippets that `@/` imports point at.
+                if self.kind == Kind::Snippet {
+                    self.refresh_library(cx);
+                }
             }
             Err(e) => self.error = Some(format!("Could not read the local database: {e:#}").into()),
         }
         cx.notify();
+    }
+
+    /// Keep the preview library (every saved snippet) current, for `@/` imports.
+    fn refresh_library(&mut self, cx: &mut Context<Self>) {
+        let snippets = self
+            .store
+            .list(Kind::Snippet)
+            .map(|rs| {
+                rs.into_iter()
+                    .filter_map(|r| match r.item {
+                        Item::Snippet(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        *Previews::get(cx).library.borrow_mut() = snippets;
     }
 
     fn flush_editor(&mut self, cx: &mut Context<Self>) {
@@ -226,6 +384,9 @@ impl AppView {
                 // Move the edited record to the top without re-reading the DB.
                 self.records.retain(|r| r.id != rec.id);
                 self.records.insert(0, rec.clone());
+                if matches!(rec.item, Item::Snippet(_)) {
+                    self.refresh_library(cx);
+                }
                 if let Item::Bookmark(Bookmark { favicon: Some(f), .. }) = &rec.item
                     && let Some(p) = favicon::cached(f)
                 {
@@ -234,6 +395,7 @@ impl AppView {
             }
             EditorEvent::Deleted(id) => {
                 self.records.retain(|r| r.id != *id);
+                self.refresh_library(cx);
                 self.selected = None;
                 self.editor = None;
                 self._editor_sub = None;
@@ -378,6 +540,20 @@ fn subtitle(item: &Item) -> String {
     }
 }
 
+/// A snippet as a prompt for an AI coding agent: where each file goes and its code.
+fn snippet_for_ai(sn: &Snippet) -> String {
+    let mut out = String::from("Add this to my project");
+    if !sn.title.is_empty() {
+        out.push_str(&format!(" ({})", sn.title));
+    }
+    out.push_str(".\n");
+    for f in &sn.files {
+        let path = if f.path.is_empty() { "a new file" } else { f.path.as_str() };
+        out.push_str(&format!("\nCreate `{path}`:\n\n```{}\n{}\n```\n", f.language, f.content.trim_end()));
+    }
+    out
+}
+
 fn display_title(item: &Item) -> String {
     match item {
         Item::Bookmark(b) => b.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| {
@@ -415,7 +591,15 @@ fn preview(item: &Item) -> String {
 }
 
 const CARD_MIN_W: f32 = 200.;
+/// Prompt grid column cap (see render_grid).
+const PROMPT_MAX_COLS: u16 = 4;
 const CARD_H: f32 = 196.;
+/// Link cards: tile row, three description lines, tags and actions.
+const LINK_CARD_H: f32 = 220.;
+/// Snippet and link cards are wider; snippet stages show this many code lines.
+const WIDE_CARD_MIN_W: f32 = 300.;
+const SNIPPET_STAGE_H: f32 = 240.;
+const SNIPPET_STAGE_LINES: usize = 11;
 const SIDEBAR_W: f32 = 248.;
 /// Grid and item panel stop widening here; extra window width becomes margin.
 const CONTENT_MAX_W: f32 = 1440.;
@@ -429,6 +613,21 @@ impl AppView {
         let next = if cx.theme().mode.is_dark() { ThemeMode::Light } else { ThemeMode::Dark };
         Theme::change(next, Some(window), cx);
         self.store.set_pref("theme", if next.is_dark() { "dark" } else { "light" });
+        cx.notify();
+    }
+
+    /// Theme choice from Settings: `None` follows the OS.
+    fn set_theme(&mut self, mode: Option<ThemeMode>, window: &mut Window, cx: &mut Context<Self>) {
+        match mode {
+            Some(m) => Theme::change(m, Some(window), cx),
+            None => Theme::sync_system_appearance(Some(window), cx),
+        }
+        let pref = match mode {
+            Some(m) if m.is_dark() => "dark",
+            Some(_) => "light",
+            None => "system",
+        };
+        self.store.set_pref("theme", pref);
         cx.notify();
     }
 
@@ -508,13 +707,18 @@ impl AppView {
     fn copy_prompt(&mut self, id: Uuid, cx: &mut Context<Self>) {
         let Some(Item::Prompt(p)) = self.records.iter().find(|r| r.id == id).map(|r| &r.item) else { return };
         let text = ayn_core::prompt::render(&p.body, &HashMap::new()).unwrap_or_else(|_| p.body.clone());
+        self.copy_text(id, 0, text, cx);
+    }
+
+    /// Copy `text` and show "Copied" on button `slot` of card `id` for 1.5s.
+    fn copy_text(&mut self, id: Uuid, slot: u8, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.copied = Some(id);
+        self.copied = Some((id, slot));
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(1500)).await;
             this.update(cx, |this, cx| {
-                if this.copied == Some(id) {
+                if this.copied == Some((id, slot)) {
                     this.copied = None;
                     cx.notify();
                 }
@@ -522,6 +726,63 @@ impl AppView {
             .ok();
         })
         .detach();
+    }
+
+    fn check_update(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update, UpdateState::Checking) {
+            return;
+        }
+        self.update = UpdateState::Checking;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { update::check() }).await;
+            this.update(cx, |this, cx| {
+                this.update = match result {
+                    Ok(Some(a)) => UpdateState::Available(a),
+                    Ok(None) => UpdateState::UpToDate,
+                    Err(e) => UpdateState::Failed(format!("{e:#}").into()),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_start_at_login(&mut self, on: bool, cx: &mut Context<Self>) {
+        match system::set_start_at_login(on) {
+            Ok(()) => {
+                self.start_at_login = on;
+                self.system_error = None;
+            }
+            Err(e) => self.system_error = Some(format!("{e:#}").into()),
+        }
+        cx.notify();
+    }
+
+    fn set_quick_note(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.store.set_pref("quick_note", if on { "on" } else { "off" });
+        self.quick_note_on = on;
+        self.system_error = None;
+        if on {
+            match system::Hotkey::register() {
+                Ok(h) => self.hotkey = Some(h),
+                Err(e) => {
+                    self.hotkey = None;
+                    self.system_error = Some(format!("{e:#}").into());
+                }
+            }
+        } else {
+            // Dropping the registration releases the shortcut for other apps.
+            self.hotkey = None;
+        }
+        cx.notify();
+    }
+
+    fn set_auto_update_check(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.auto_update_check = on;
+        self.store.set_pref("update_check", if on { "on" } else { "off" });
+        cx.notify();
     }
 
     fn set_hover(&mut self, target: Hover, on: bool, cx: &mut Context<Self>) {
@@ -547,6 +808,10 @@ impl AppView {
         let mono = matches!(item, Item::Snippet(_) | Item::Prompt(_));
         // A prompt card shows the prompt text only; title, tags and Copy sit under it.
         let is_prompt = matches!(item, Item::Prompt(_));
+        let note_tags: Vec<String> = match item {
+            Item::Note(n) => n.tags.clone(),
+            _ => Vec::new(),
+        };
         let hovered = self.hovered == Some(Hover::Card(id));
 
         // Hover lifts the card 3px and lightens it; both ease in and out.
@@ -613,9 +878,18 @@ impl AppView {
                     } else {
                         // One truncated row per line, so the card never shows half a
                         // line.
-                        el.children(body.lines().take(4).map(|l| div().truncate().child(l.to_owned())))
+                        el.children(body.lines().take(if note_tags.is_empty() { 4 } else { 3 }).map(|l| div().truncate().child(l.to_owned())))
                     }),
             )
+            // Note tags as small chips along the bottom (up to 3).
+            .when(!note_tags.is_empty(), |el| {
+                el.child(
+                    h_flex()
+                        .gap_1()
+                        .overflow_hidden()
+                        .children(note_tags.iter().take(3).map(|t| ui::tag_chip_small(t.clone().into(), theme))),
+                )
+            })
             .when(!vars.is_empty() && !is_prompt, |el| {
                 let chips: Vec<String> = vars.iter().map(|v| format!("{{{{{v}}}}}")).collect();
                 el.child(
@@ -631,6 +905,282 @@ impl AppView {
             .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
     }
 
+    /// Hover lift and background shared by every card.
+    fn card_motion(&self, id: Uuid, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> (f32, Hsla) {
+        let hovered = self.hovered == Some(Hover::Card(id));
+        let key = id.as_u128() as usize;
+        let lift = transition(SharedString::from(format!("card-lift-{key}")), if hovered { -3f32 } else { 0. }, ui::fast(), window, cx);
+        let bg = ui::color(
+            format!("card-bg-{key}"),
+            if hovered { theme.list_hover } else { theme.colors.list },
+            ui::fast(),
+            window,
+            cx,
+        );
+        (lift, bg)
+    }
+
+    /// Link card: favicon tile and title, the page's own description, tags,
+    /// and Open / Copy link.
+    fn link_card(&self, id: Uuid, b: &Bookmark, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (lift, bg) = self.card_motion(id, theme, window, cx);
+        let title = display_title(&Item::Bookmark(b.clone()));
+        let host = subtitle(&Item::Bookmark(b.clone()));
+        // Page description first; the user's note, then the host, when the
+        // page has none.
+        let body = b
+            .description
+            .clone()
+            .filter(|d| !d.is_empty())
+            .or_else(|| (!b.note.trim().is_empty()).then(|| b.note.clone()))
+            .unwrap_or(host);
+        let tile = div()
+            .size(px(40.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(10.))
+            .bg(theme.muted)
+            .map(|el| match self.icons.get(&id) {
+                Some(path) => el.child(img(path.clone()).size(px(24.)).rounded(px(6.))),
+                None => el
+                    .text_color(theme.muted_foreground)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title.chars().next().unwrap_or('?').to_uppercase().to_string()),
+            });
+        let url = b.url.clone();
+        let link = b.url.clone();
+        let copied = self.copied == Some((id, 1));
+        v_flex()
+            .id(SharedString::from(id.to_string()))
+            .relative()
+            .top(px(lift))
+            .h(px(LINK_CARD_H))
+            .p_5()
+            .gap_4()
+            .overflow_hidden()
+            .rounded(px(16.))
+            .bg(bg)
+            .cursor_pointer()
+            .active(|s| s.opacity(0.85))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(tile)
+                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .text_color(theme.muted_foreground)
+                    .line_clamp(3)
+                    .text_ellipsis()
+                    .child(body),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .overflow_hidden()
+                            .children(b.tags.iter().take(2).map(|t| ui::tag_chip_small(t.clone().into(), theme))),
+                    )
+                    .child(
+                        ui::icon_pill(SharedString::from(format!("open-{id}")))
+                            .ghost()
+                            .icon(IconName::ExternalLink)
+                            .tooltip("Open link")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.open_url(url.trim());
+                            })),
+                    )
+                    .child(
+                        ui::icon_pill(SharedString::from(format!("copy-link-{id}")))
+                            .ghost()
+                            .icon(if copied { IconName::Check } else { IconName::Copy })
+                            .tooltip("Copy link")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.copy_text(id, 1, link.trim().to_owned(), cx);
+                            })),
+                    ),
+            )
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| this.set_hover(Hover::Card(id), *on, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
+            .into_any_element()
+    }
+
+    /// Snippet card, after designbookmark.com: a code stage (light or dark per
+    /// card), title and language under it, then Copy code / Copy for AI.
+    fn snippet_card(&self, id: Uuid, sn: &Snippet, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (lift, bg) = self.card_motion(id, theme, window, cx);
+        let light = self.light_stages.contains(&id);
+        let file = sn.files.first().cloned().unwrap_or_default();
+        let title = display_title(&Item::Snippet(sn.clone()));
+        let detail = match (file.language.is_empty(), file.path.is_empty()) {
+            (false, false) => format!("{} · {}", file.language, file.path),
+            (false, true) => file.language.clone(),
+            (true, false) => file.path.clone(),
+            (true, true) => "Snippet".into(),
+        };
+        let (stage_bg, stage_fg) = if light {
+            (gpui_kit::rgb(0xFFFFFF).into(), gpui_kit::rgb(0x171717).into())
+        } else {
+            (gpui_kit::rgb(0x0A0A0A).into(), gpui_kit::rgb(0xD4D4D4).into())
+        };
+        let (stage_bg, stage_fg): (Hsla, Hsla) = (stage_bg, stage_fg);
+        let code_lines: Vec<String> = file.content.lines().take(SNIPPET_STAGE_LINES).map(str::to_owned).collect();
+        let code = file.content.clone();
+        let for_ai = snippet_for_ai(sn);
+        let (copied_code, copied_ai) = (self.copied == Some((id, 2)), self.copied == Some((id, 3)));
+        // Live React preview where the platform and the snippet allow it.
+        let live = (preview::enabled() && preview::is_previewable(sn))
+            .then(|| {
+                let previews = Previews::get(cx);
+                let html = preview::page(sn, &previews.library.borrow(), !light, false, 14.)?;
+                Some((html, previews))
+            })
+            .flatten();
+
+        // Inset action button: 36px, 8px radius, muted text that brightens on hover.
+        let action = |slot: &str, icon: IconName, label: &'static str| {
+            h_flex()
+                .id(SharedString::from(format!("{slot}-{id}")))
+                .flex_1()
+                .min_w_0()
+                .h(px(ui::BTN_H))
+                .gap_1p5()
+                .justify_center()
+                .rounded(px(8.))
+                .bg(theme.muted.opacity(0.6))
+                .text_size(rems(0.833))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .cursor_pointer()
+                .hover(|s| s.text_color(theme.foreground))
+                .active(|s| s.opacity(0.85))
+                .child(Icon::new(icon).size(px(14.)))
+                .child(div().truncate().child(label))
+        };
+
+        v_flex()
+            .id(SharedString::from(id.to_string()))
+            .relative()
+            .top(px(lift))
+            .p_2()
+            .rounded(px(20.))
+            .bg(bg)
+            .child(
+                // Stage: the code itself, on its own light or dark surface.
+                div()
+                    .id(SharedString::from(format!("stage-{id}")))
+                    .relative()
+                    .h(px(SNIPPET_STAGE_H))
+                    .p_4()
+                    .pr(px(48.))
+                    .overflow_hidden()
+                    .rounded(px(14.))
+                    .bg(stage_bg)
+                    .text_color(stage_fg)
+                    .font_family(theme.mono_font_family.clone())
+                    .text_size(rems(0.833))
+                    .cursor_pointer()
+                    .children(code_lines.into_iter().map(|l| div().truncate().child(if l.is_empty() { " ".to_owned() } else { l })))
+                    // Live preview over the code (the code shows while it loads,
+                    // and when the card is partly scrolled out of view).
+                    .children(live.map(|(html, previews)| {
+                        let key = format!("card-{id}");
+                        let grid = self.grid_scroll.clone();
+                        canvas(
+                            move |bounds, window, _| {
+                                let viewport = grid.bounds();
+                                let inside = bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom();
+                                let mut host = previews.host.borrow_mut();
+                                if inside {
+                                    host.place(&key, &html, bounds, window);
+                                } else {
+                                    host.hide(&key);
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                    }))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("stage-theme-{id}")))
+                            .absolute()
+                            .top_3()
+                            .right_3()
+                            .size(px(32.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(gpui_kit::rgba(0x7474802E))
+                            .text_color(stage_fg)
+                            .cursor_pointer()
+                            .child(Icon::new(if light { IconName::Moon } else { IconName::Sun }).size(px(16.)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if !this.light_stages.remove(&id) {
+                                    this.light_stages.insert(id);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx))),
+            )
+            .child(
+                // The stage belongs to the live preview (it takes the clicks), so
+                // the title row is what opens the snippet.
+                h_flex()
+                    .id(SharedString::from(format!("snippet-head-{id}")))
+                    .items_start()
+                    .gap_2()
+                    .px_3()
+                    .pt_3()
+                    .pb_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(title))
+                            .child(div().truncate().text_size(rems(0.833)).text_color(theme.muted_foreground).child(detail)),
+                    )
+                    .child(
+                        ui::icon_pill(SharedString::from(format!("open-snippet-{id}")))
+                            .ghost()
+                            .icon(IconName::ExternalLink)
+                            .tooltip("Open")
+                            .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .child(
+                        action("copy-code", if copied_code { IconName::Check } else { IconName::Copy }, if copied_code { "Copied" } else { "Copy code" })
+                            .on_click(cx.listener(move |this, _, _, cx| this.copy_text(id, 2, code.clone(), cx))),
+                    )
+                    .child(
+                        action("copy-ai", if copied_ai { IconName::Check } else { IconName::MessageSquareText }, if copied_ai { "Copied" } else { "Copy for AI" })
+                            .on_click(cx.listener(move |this, _, _, cx| this.copy_text(id, 3, for_ai.clone(), cx))),
+                    ),
+            )
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| this.set_hover(Hover::Card(id), *on, cx)))
+            .into_any_element()
+    }
+
     /// Prompt in the grid: the card, then title and tags under it and Copy on
     /// the right.
     fn prompt_tile(
@@ -641,33 +1191,44 @@ impl AppView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let copied = self.copied == Some(id);
+        let copied = self.copied == Some((id, 0));
         let title = display_title(&Item::Prompt(p.clone()));
+        // Title and tags stack tightly; a compact Copy sits beside them.
         v_flex()
             .gap_2()
             .child(card)
             .child(
                 h_flex()
+                    .items_start()
                     .gap_2()
                     .px_1()
-                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
+                            .when(!p.tags.is_empty(), |el| {
+                                el.child(
+                                    // Wrap rather than clip on narrow cards.
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .children(p.tags.iter().map(|t| ui::tag_chip_small(t.clone().into(), theme))),
+                                )
+                            }),
+                    )
                     .child(
                         ui::pill(SharedString::from(format!("copy-{id}")))
                             .ghost()
+                            .h(px(28.))
+                            .px_2p5()
+                            .text_size(rems(0.833))
                             .icon(if copied { IconName::Check } else { IconName::Copy })
                             .label(if copied { "Copied" } else { "Copy" })
                             .on_click(cx.listener(move |this, _, _, cx| this.copy_prompt(id, cx))),
                     ),
             )
-            .when(!p.tags.is_empty(), |el| {
-                el.child(
-                    h_flex()
-                        .gap_1p5()
-                        .px_1()
-                        .overflow_hidden()
-                        .children(p.tags.iter().take(3).map(|t| ui::tag_chip(t.clone().into(), theme))),
-                )
-            })
             .into_any_element()
     }
 
@@ -678,7 +1239,7 @@ impl AppView {
         &self,
         id: &'static str,
         icon: IconName,
-        text: &'static str,
+        text: impl Into<SharedString>,
         keys: Option<Kbd>,
         labels: bool,
         active: bool,
@@ -715,7 +1276,7 @@ impl AppView {
             .when(!disabled, |el| el.cursor_pointer().active(|s| s.opacity(0.85)))
             .when(active, |el| el.text_color(theme.foreground))
             .child(Icon::new(if active { icon.filled() } else { icon }))
-            .when(labels, |el| el.child(div().flex_1().whitespace_nowrap().child(text)).children(keys))
+            .when(labels, |el| el.child(div().flex_1().whitespace_nowrap().child(text.into())).children(keys))
             .on_hover(cx.listener(move |this, on: &bool, _, cx| this.set_hover(Hover::Action(id), *on, cx)))
     }
 
@@ -723,7 +1284,6 @@ impl AppView {
         let target = if self.sidebar_collapsed { SIDEBAR_MIN } else { SIDEBAR_W };
         let width = transition("sidebar-w", target, ui::medium(), window, cx);
         let labels = width >= SIDEBAR_LABELS_AT;
-        let dark = cx.theme().mode.is_dark();
 
         let (sync_text, sync_color): (SharedString, Hsla) = match &self.sync_state {
             SyncState::Off => ("Sync off. Set AYN_SERVER and AYN_TOKEN.".into(), theme.muted_foreground),
@@ -796,20 +1356,6 @@ impl AppView {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             );
 
-        let theme_button = self.sidebar_row(
-            "theme",
-            if dark { IconName::Sun } else { IconName::Moon },
-            if dark { "Light mode" } else { "Dark mode" },
-            self.hint("theme"),
-            labels,
-            false,
-            false,
-            theme,
-            window,
-            cx,
-        )
-        .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx)));
-
         let sync_button = self.sync.is_some().then(|| {
             let failed = matches!(self.sync_state, SyncState::Failed(_));
             self.sidebar_row(
@@ -831,6 +1377,28 @@ impl AppView {
             .sidebar_row("settings", IconName::Settings, "Settings", None, labels, self.settings_open, false, theme, window, cx)
             .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx)));
 
+        // A newer release: one row that opens its download for this OS.
+        let update_button = match &self.update {
+            UpdateState::Available(a) => {
+                let url = a.url.clone();
+                Some(
+                    self.sidebar_row("update", IconName::ExternalLink, format!("Update to v{}", a.version), None, labels, true, false, theme, window, cx)
+                        .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
+                )
+            }
+            _ => None,
+        };
+        // After an update: release notes once, until clicked.
+        let whats_new = self.updated_to.clone().map(|v| {
+            let url = update::notes_url(&v);
+            self.sidebar_row("whats-new", IconName::Check, format!("What's new in v{v}"), None, labels, false, false, theme, window, cx)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.open_url(&url);
+                    this.updated_to = None;
+                    cx.notify();
+                }))
+        });
+
         v_flex()
             .w(px(width))
             .flex_none()
@@ -845,7 +1413,9 @@ impl AppView {
             .child(
                 v_flex()
                     .gap_2()
-                    .when(labels, |el| {
+                    // Local-only (no server configured) shows no sync line at all;
+                    // errors still show.
+                    .when(labels && (self.sync.is_some() || self.error.is_some()), |el| {
                         el.child(
                             div()
                                 .px_3()
@@ -855,9 +1425,10 @@ impl AppView {
                                 .child(self.error.clone().unwrap_or(sync_text)),
                         )
                     })
+                    .children(whats_new)
+                    .children(update_button)
                     .children(sync_button)
-                    .child(settings_button)
-                    .child(theme_button),
+                    .child(settings_button),
             )
     }
 
@@ -868,14 +1439,44 @@ impl AppView {
         // Columns follow the window: as many cards of at least CARD_MIN_W as fit.
         let side = if self.sidebar_collapsed { SIDEBAR_MIN } else { SIDEBAR_W };
         let main_w = (f32::from(window.viewport_size().width) - side - 12. * 3. - 24. * 2.).min(CONTENT_MAX_W);
-        let cols = ((main_w + 16.) / (CARD_MIN_W + 16.)).floor().clamp(1., 8.) as u16;
+        // Snippet and link cards carry more (code stage, description) and need
+        // more width than notes.
+        let min_w = if matches!(self.kind, Kind::Snippet | Kind::Bookmark) { WIDE_CARD_MIN_W } else { CARD_MIN_W };
+        let cols = ((main_w + 16.) / (min_w + 16.)).floor().clamp(1., 8.) as u16;
+        // Prompts read better wide: at most 4 columns, so each card fits more text.
+        let cols = if self.kind == Kind::Prompt { cols.min(PROMPT_MAX_COLS) } else { cols };
 
         // `Styled::h` sets the frame height; `Input::h` would only size
         // multi-line inputs.
+        // Clear button replaces the key hint once there is text: 16px icon in a
+        // 28px round target, spaced off the field's right edge.
+        let has_query = !self.search.read(cx).value().is_empty();
+        let clear = div()
+            .id("clear-search")
+            .ml_2()
+            .mr_1()
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .text_color(theme.muted_foreground)
+            .hover(|s| s.bg(theme.muted).text_color(theme.foreground))
+            .child(Icon::new(IconName::X).size(px(16.)))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.search.update(cx, |s, cx| s.set_value("", window, cx));
+                cx.notify();
+            }));
         let search_input = Input::new(&self.search)
             .prefix(div().pr_2().child(Icon::new(IconName::Search)))
-            .when_some(self.hint("search"), |el, k| el.suffix(k))
-            .cleanable(true)
+            .map(|el| {
+                if has_query {
+                    el.suffix(clear)
+                } else {
+                    el.when_some(self.hint("search"), |el, k| el.suffix(div().ml_2().child(k)))
+                }
+            })
             .focus_bordered(false)
             .rounded(px(999.))
             .bg(theme.colors.list)
@@ -904,11 +1505,16 @@ impl AppView {
         } else {
             let mut cards = Vec::with_capacity(visible.len());
             for rec in &visible {
-                let card = self.render_card(rec, theme, window, cx).into_any_element();
-                cards.push(match &rec.item {
-                    Item::Prompt(p) => self.prompt_tile(rec.id, p, card, theme, cx),
-                    _ => card,
-                });
+                let card = match &rec.item {
+                    Item::Bookmark(b) => self.link_card(rec.id, b, theme, window, cx),
+                    Item::Snippet(sn) => self.snippet_card(rec.id, sn, theme, window, cx),
+                    Item::Prompt(p) => {
+                        let card = self.render_card(rec, theme, window, cx).into_any_element();
+                        self.prompt_tile(rec.id, p, card, theme, cx)
+                    }
+                    Item::Note(_) => self.render_card(rec, theme, window, cx).into_any_element(),
+                };
+                cards.push(card);
             }
             // pt leaves room for the hover lift so the top row never clips.
             div().grid().grid_cols(cols).gap_4().pt_1().pb_6().children(cards).into_any_element()
@@ -924,7 +1530,7 @@ impl AppView {
             .gap_5()
             .child(div().text_size(ui::text_xl()).font_weight(FontWeight::SEMIBOLD).child(label(self.kind)))
             .child(search)
-            .child(div().id("grid").flex_1().min_h_0().overflow_y_scroll().child(content));
+            .child(div().id("grid").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.grid_scroll).child(content));
         // Replays when the section changes.
         ui::enter(page, ("grid", self.kind as usize), cx)
     }
@@ -980,11 +1586,38 @@ impl AppView {
                     )),
             )
             .child(
-                div().flex_none().child(Switch::new("shortcuts")
+                div().flex_none().cursor_pointer().child(Switch::new("shortcuts")
                     .checked(self.shortcuts)
                     .accessibility_label("Keyboard shortcuts")
                     .on_click(cx.listener(|this, on: &bool, _, cx| this.set_shortcuts(*on, cx)))),
             );
+
+        // Theme: System follows the OS; the choice is saved per device.
+        let saved = self.store.pref("theme");
+        let current = match saved.as_deref() {
+            Some("light") => 1,
+            Some("dark") => 2,
+            _ => 0,
+        };
+        let mut segments = h_flex().p_1().gap_1().rounded(px(999.)).bg(theme.muted);
+        for (ix, (label, mode)) in
+            [("System", None), ("Light", Some(ThemeMode::Light)), ("Dark", Some(ThemeMode::Dark))].into_iter().enumerate()
+        {
+            segments = segments.child(
+                ui::pill(("theme-mode", ix))
+                    .ghost()
+                    .label(label)
+                    .selected(ix == current)
+                    .on_click(cx.listener(move |this, _, window, cx| this.set_theme(mode, window, cx))),
+            );
+        }
+        let appearance = h_flex()
+            .gap_6()
+            .p_5()
+            .rounded(px(16.))
+            .bg(theme.colors.list)
+            .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Theme"))
+            .child(segments);
 
         let mut list = v_flex().p_2().rounded(px(16.)).bg(theme.colors.list);
         for sc in keys::SHORTCUTS.iter() {
@@ -1048,22 +1681,129 @@ impl AppView {
                         .max_w(px(720.))
                         .gap_3()
                         .pb_6()
+                        .child(appearance)
                         .child(toggle)
-                        .child(list)
+                        // The shortcut list only matters while shortcuts are on.
+                        .when(self.shortcuts, |el| el.child(list))
                         .when_some(self.key_error.clone(), |el, e| {
                             el.child(div().px_2().text_color(theme.danger).child(e))
                         })
-                        .child(
-                            h_flex()
-                                .p_5()
-                                .rounded(px(16.))
-                                .bg(theme.colors.list)
-                                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Version"))
-                                .child(div().text_color(theme.muted_foreground).child(format!("ayn {VERSION}"))),
-                        ),
+                        .when(system::SUPPORTED, |el| el.child(self.render_system_card(theme, cx)))
+                        .child(self.render_version_card(theme, cx)),
                 ),
             );
         ui::enter(page, "settings", cx)
+    }
+}
+
+impl AppView {
+    /// Start at sign-in and the quick note shortcut (Windows and macOS).
+    fn render_system_card(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let row = |title: &'static str, detail: String| {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().text_color(theme.muted_foreground).child(detail))
+        };
+        v_flex()
+            .p_5()
+            .gap_5()
+            .rounded(px(16.))
+            .bg(theme.colors.list)
+            .child(
+                h_flex()
+                    .gap_6()
+                    .child(row("Open ayn when you sign in", "Starts ayn with your computer.".into()))
+                    .child(
+                        div().cursor_pointer().child(
+                            Switch::new("start-at-login")
+                                .checked(self.start_at_login)
+                                .accessibility_label("Open ayn when you sign in")
+                                .on_click(cx.listener(|this, on: &bool, _, cx| this.set_start_at_login(*on, cx))),
+                        ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_6()
+                    .child(row(
+                        "Quick note shortcut",
+                        format!(
+                            "Press {} anywhere to write a note in a small window while ayn is running.",
+                            system::QUICK_NOTE_KEYS
+                        ),
+                    ))
+                    .child(
+                        div().cursor_pointer().child(
+                            Switch::new("quick-note")
+                                .checked(self.quick_note_on)
+                                .accessibility_label("Quick note shortcut")
+                                .on_click(cx.listener(|this, on: &bool, _, cx| this.set_quick_note(*on, cx))),
+                        ),
+                    ),
+            )
+            .when_some(self.system_error.clone(), |el, e| el.child(div().text_color(theme.danger).child(e)))
+    }
+
+    /// Version, update status, Check now and the automatic-check switch.
+    fn render_version_card(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let (status, color): (SharedString, Hsla) = match &self.update {
+            UpdateState::Idle => ("Not checked yet".into(), theme.muted_foreground),
+            UpdateState::Checking => ("Checking GitHub Releases…".into(), theme.muted_foreground),
+            UpdateState::UpToDate => ("You have the latest version".into(), theme.muted_foreground),
+            UpdateState::Available(a) => (format!("Version {} is available", a.version).into(), theme.foreground),
+            UpdateState::Failed(e) => (format!("Could not check: {e}").into(), theme.danger),
+        };
+        let available = match &self.update {
+            UpdateState::Available(a) => Some(a.url.clone()),
+            _ => None,
+        };
+        v_flex()
+            .p_5()
+            .gap_4()
+            .rounded(px(16.))
+            .bg(theme.colors.list)
+            .child(
+                h_flex()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("ayn {VERSION}")))
+                            .child(div().text_color(color).child(status)),
+                    )
+                    .map(|el| match available {
+                        Some(url) => el.child(
+                            ui::pill("download-update")
+                                .primary()
+                                .icon(IconName::ExternalLink)
+                                .label("Download")
+                                .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
+                        ),
+                        None => el.child(
+                            ui::pill("check-update")
+                                .ghost()
+                                .icon(IconName::RefreshCw)
+                                .label("Check now")
+                                .on_click(cx.listener(|this, _, _, cx| this.check_update(cx))),
+                        ),
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_4()
+                    .child(div().flex_1().text_color(theme.muted_foreground).child("Check for updates when ayn starts"))
+                    .child(
+                        div().cursor_pointer().child(Switch::new("auto-update")
+                            .checked(self.auto_update_check)
+                            .accessibility_label("Check for updates when ayn starts")
+                            .on_click(cx.listener(|this, on: &bool, _, cx| this.set_auto_update_check(*on, cx)))),
+                    ),
+            )
     }
 }
 
@@ -1073,6 +1813,25 @@ impl Render for AppView {
             self.open_editor(rec, window, cx);
         }
         let theme = cx.theme().clone();
+
+        // Native previews draw over everything: hide all that this screen
+        // does not show. Visible ones are placed by their stage while painting.
+        let mut expected = std::collections::HashSet::new();
+        if !self.settings_open {
+            match &self.editor {
+                Some(_) => {
+                    if let Some(id) = self.selected {
+                        expected.insert(format!("detail-{id}"));
+                    }
+                }
+                None if self.kind == Kind::Snippet => {
+                    // Only cards that pass the search are on screen.
+                    expected.extend(self.visible(cx).iter().map(|r| format!("card-{}", r.id)));
+                }
+                None => {}
+            }
+        }
+        Previews::get(cx).host.borrow_mut().begin_frame(&expected);
 
         let main = match self.editor.clone() {
             _ if self.settings_open => self.render_settings(&theme, cx),
@@ -1085,6 +1844,7 @@ impl Render for AppView {
             .p_3()
             .gap_3()
             .key_context("AynApp")
+            .capture_key_down(|_, _, cx| Previews::get(cx).host.borrow_mut().note_input())
             .track_focus(&self.focus)
             .bg(theme.background)
             .text_color(theme.foreground)

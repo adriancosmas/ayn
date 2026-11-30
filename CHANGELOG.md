@@ -11,6 +11,60 @@ commit `vX.Y.Z`. The desktop app shows the version in Settings.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
+### Added
+
+- Quick note (Windows, macOS): press Ctrl+Shift+Space anywhere while ayn is
+  running to write a note in a small window; Ctrl/Cmd+Enter saves it to
+  Notes, Esc closes. On/off in Settings.
+- Open ayn when you sign in (Windows, macOS), in Settings.
+- Long code (over 20 lines) in snippets and note code blocks is folded behind
+  "Show code"; code shows at full height with no inner scrollbar.
+- Note cards show up to three tag chips.
+- Release builds for Windows, macOS (Apple Silicon and Intel) and Linux,
+  published to GitHub Releases from a version tag
+  (`.github/workflows/release.yml`).
+- Update check: ayn looks for a newer GitHub release at start (can be turned
+  off in Settings), offers the download for your system, and shows "What's
+  new" once after you update. Settings shows the version with Check now.
+- Live snippet previews (Windows and macOS): React/TSX snippets render in an
+  embedded web view on their card and on the detail page, with Tailwind and
+  npm packages from esm.sh. `@/components/...` and other `@/` imports resolve
+  to your saved snippets by path, `@/lib/utils` falls back to a built-in
+  `cn()`, and anything missing shows a labelled placeholder.
+  `AYN_NO_PREVIEW=1` turns previews off.
+- Snippet detail page: preview with replay, expand and light/dark; file tabs
+  with copy; Install section with the shadcn CLI command for bun, npm, pnpm
+  and yarn from the snippet's registry item, or the files to copy manually.
+- Links store the page's description, fetched with the title and icon;
+  links saved earlier fetch it the next time they are opened.
+- Snippet cards: per-card light/dark code stage, Copy code and Copy for AI.
+- Settings: Theme (System, Light, Dark).
+
+### Changed
+
+- Search: larger clear button with room on the right; it replaces the key
+  hint while there is text.
+- Every button shows the pointer cursor.
+- Prompt card tags wrap instead of being cut off on narrow cards.
+- Live previews have rounded corners (the web view is transparent and the
+  page draws the rounded stage).
+- The sidebar shows no sync line when no sync server is set up.
+- Prompt cards: tags sit directly under the title; smaller Copy button.
+- Link page: title, tags, URL field and note share one left edge; the
+  favicon sits inside the URL field.
+- Theme moved from the sidebar into Settings.
+- The shortcut list in Settings shows only while shortcuts are on.
+- Prompt bodies use the same block editor as notes.
+- Link cards: favicon tile, title, page description, tags, Open and
+  Copy link.
+- Snippet cards follow designbookmark.com: code stage, title and language,
+  inset action buttons.
+- Prompts grid shows at most 4 columns, so cards are wider and show more of
+  the prompt.
+- Tags on prompt cards use a smaller chip.
+
 ## [0.2.0] - 2026-11-30
 
 ### Added
@@ -66,6 +120,7 @@ First version: a local-first desktop app with an optional sync server.
     golden-ratio type scale, motion that honours the OS reduced-motion
     setting.
 
-[Unreleased]: https://github.com/adriancosmas/ayn/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/adriancosmas/ayn/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/adriancosmas/ayn/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/adriancosmas/ayn/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/adriancosmas/ayn/releases/tag/v0.1.0

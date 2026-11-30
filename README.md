@@ -5,11 +5,27 @@ Local-first notes, links, snippets and prompts for developers. Find an item fast
 ## Features
 
 - **Notes**: block editor (text, headings, lists, to-do, quote, code, divider), Markdown shortcuts, `/` block menu, stored as Markdown.
-- **Links**: title and favicon fetched automatically.
-- **Snippets**: multi-file, syntax highlighted, Copy per file.
+- **Links**: title, favicon and page description fetched automatically.
+- **Snippets**: multi-file, syntax highlighted, Copy per file. React/TSX snippets render as a live preview (Windows and macOS), including `@/components/...` imports from your other saved snippets; install commands for the shadcn CLI.
 - **Prompts**: `{{name}}` / `{{name:default}}` variables become a fill-in form; Copy the filled prompt.
 - Tags on every item, search per section, light and dark themes.
 - Works offline. Optional sync server.
+
+## Install
+
+Download the build for your system from [Releases](https://github.com/adriancosmas/ayn/releases):
+
+| System | File | First run |
+|---|---|---|
+| Windows (x64) | `ayn-desktop-<version>-windows-x86_64.zip` | Unzip, run `ayn.exe`. SmartScreen: *More info → Run anyway* (the build is not signed). |
+| macOS (Apple Silicon / Intel) | `ayn-desktop-<version>-macos-aarch64.zip` / `-x86_64.zip` | Unzip, move `ayn.app` to Applications, right-click → *Open* the first time (not notarized). |
+| Linux (x64) | `ayn-desktop-<version>-linux-x86_64.tar.gz` | Extract, run `./ayn`. |
+
+ayn checks Releases when it starts (Settings → turn off) and offers the download when a newer version exists. Your data stays where it is between versions.
+
+### Live previews
+
+Snippet previews run in the system web view (WebView2 on Windows, WKWebView on macOS; Linux shows the code instead). React, Tailwind and npm packages load from esm.sh and jsDelivr, so previews need internet. Set `AYN_NO_PREVIEW=1` to turn them off.
 
 ## Layout
 
@@ -67,3 +83,9 @@ cargo test --workspace
 
 - [DESIGN.md](DESIGN.md): UI direction
 - [CHANGELOG.md](CHANGELOG.md): releases and versioning
+
+## Releasing
+
+1. Bump `version` in the root `Cargo.toml` and move the `Unreleased` notes in `CHANGELOG.md` under the new version.
+2. Commit, then tag and push: `git tag vX.Y.Z && git push origin main vX.Y.Z`.
+3. `.github/workflows/release.yml` builds Windows, macOS (Apple Silicon and Intel) and Linux, and publishes the GitHub Release with the changelog section as notes.

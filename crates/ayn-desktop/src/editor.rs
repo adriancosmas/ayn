@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -19,6 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use uuid::Uuid;
 
+use crate::preview::{self, Previews};
 use crate::store::Store;
 use crate::blocks::{NoteBlocks, NoteBlocksEvent};
 use crate::ui::IconName;
@@ -55,6 +56,7 @@ enum Fields {
         url: Entity<InputState>,
         note: Entity<TextareaState>,
         favicon: Option<String>,
+        description: Option<String>,
         icon_path: Option<PathBuf>,
         fetch: Fetch,
         fetched_url: String,
@@ -63,10 +65,23 @@ enum Fields {
         description: Entity<InputState>,
         files: Vec<FileFields>,
         active: usize,
+        /// shadcn registry item for the install command, e.g. `@beui/number-ticker`.
+        slug: Entity<InputState>,
+        /// Install section: CLI (false) or Manual (true).
+        manual: bool,
+        /// Package manager tab: index into PACKAGE_MANAGERS.
+        pm: usize,
+        /// The preview fills the panel (toggled from inside the preview).
+        expanded: bool,
+        /// Long code shown in full ("Show code").
+        code_open: bool,
+        scroll: ScrollHandle,
     },
     Prompt {
         description: Entity<InputState>,
-        body: Entity<EditorState>,
+        /// Same block editor as notes; the Markdown it writes is the prompt.
+        body: Entity<NoteBlocks>,
+        scroll: ScrollHandle,
         vars: Vec<(SharedString, Entity<InputState>)>,
         error: Option<SharedString>,
     },
@@ -85,6 +100,8 @@ pub struct ItemEditor {
     copied: Option<usize>,
     /// Delete confirmation dialog is showing.
     confirm_delete: bool,
+    /// The tag menu is open; a live preview must not cover it.
+    tags_open: Rc<Cell<bool>>,
     /// Fetched page title waiting for a window to apply it.
     pending_title: Option<String>,
     save_task: Option<Task<()>>,
@@ -92,6 +109,24 @@ pub struct ItemEditor {
 }
 
 type TagBox = ComboboxState<Vec<SharedString>>;
+
+/// Snippet detail: preview stage height (collapsed).
+const DETAIL_STAGE_H: f32 = 380.;
+const PACKAGE_MANAGERS: [&str; 4] = ["bun", "npm", "pnpm", "yarn"];
+/// `copied` slots past the file indices, so each Copy button confirms alone.
+const INSTALL_COPY_SLOT: usize = 1000;
+const MANUAL_COPY_SLOT: usize = 2000;
+
+/// shadcn CLI install command for a registry item.
+fn install_command(pm: &str, item: &str) -> String {
+    let runner = match pm {
+        "bun" => "bunx --bun",
+        "pnpm" => "pnpm dlx",
+        "yarn" => "yarn dlx",
+        _ => "npx",
+    };
+    format!("{runner} shadcn@latest add {item}")
+}
 
 fn text_input(placeholder: &str, value: &str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
     let (placeholder, value) = (placeholder.to_owned(), value.to_owned());
@@ -194,9 +229,11 @@ impl ItemEditor {
                     url,
                     note,
                     favicon: b.favicon.clone(),
+                    description: b.description.clone(),
                     icon_path,
                     fetch: Fetch::Idle,
-                    fetched_url: if b.title.is_some() { b.url.clone() } else { String::new() },
+                    // Fetched before means title and description are known.
+                    fetched_url: if b.title.is_some() && b.description.is_some() { b.url.clone() } else { String::new() },
                 }
             }
             Item::Snippet(s) => {
@@ -209,15 +246,32 @@ impl ItemEditor {
                     subs.extend(Self::subscribe_file(&ff, window, cx));
                     files.push(ff);
                 }
-                Fields::Snippet { description, files, active: 0 }
+                let slug = text_input("@beui/number-ticker or a registry URL", s.slug.as_deref().unwrap_or(""), window, cx);
+                subs.push(cx.subscribe_in(&slug, window, Self::on_change));
+                Fields::Snippet {
+                    description,
+                    files,
+                    active: 0,
+                    slug,
+                    manual: false,
+                    pm: 0,
+                    expanded: false,
+                    code_open: false,
+                    scroll: ScrollHandle::new(),
+                }
             }
             Item::Prompt(p) => {
                 let description = text_input("When to use it", &p.description, window, cx);
-                let body = code_editor("markdown", &p.body, window, cx);
-                body.update(cx, |s, cx| s.set_line_number(false, window, cx));
+                let text = p.body.clone();
+                let scroll = ScrollHandle::new();
+                let handle = scroll.clone();
+                let body = cx.new(|cx| NoteBlocks::new(&text, handle, window, cx));
                 subs.push(cx.subscribe_in(&description, window, Self::on_change));
-                subs.push(cx.subscribe_in(&body, window, Self::on_prompt_body));
-                Fields::Prompt { description, body, vars: Vec::new(), error: None }
+                subs.push(cx.subscribe_in(&body, window, |this, _, _: &NoteBlocksEvent, window, cx| {
+                    this.sync_prompt_vars(window, cx);
+                    this.schedule_save(cx);
+                }));
+                Fields::Prompt { description, body, scroll, vars: Vec::new(), error: None }
             }
         };
 
@@ -232,6 +286,7 @@ impl ItemEditor {
             save_error: None,
             copied: None,
             confirm_delete: false,
+            tags_open: Rc::new(Cell::new(false)),
             pending_title: None,
             save_task: None,
             _subs: subs,
@@ -242,10 +297,19 @@ impl ItemEditor {
         }
         // A link saved without metadata (offline, or synced from the web app
         // before its fetch finished) gets it the first time it is opened.
-        if matches!(&this.last_saved, Item::Bookmark(b) if b.title.is_none() && !b.url.is_empty()) {
+        // Links saved before descriptions existed fetch once to get one.
+        if matches!(&this.last_saved, Item::Bookmark(b) if (b.title.is_none() || b.description.is_none()) && !b.url.is_empty()) {
             this.fetch_meta(false, cx);
         }
         this
+    }
+
+    /// The preview asked to fill the panel (or shrink back).
+    pub fn toggle_preview_expanded(&mut self, cx: &mut Context<Self>) {
+        if let Fields::Snippet { expanded, .. } = &mut self.fields {
+            *expanded = !*expanded;
+            cx.notify();
+        }
     }
 
     /// True when the editor is showing exactly `item` with no pending edits.
@@ -291,19 +355,6 @@ impl ItemEditor {
         }
     }
 
-    fn on_prompt_body(
-        &mut self,
-        state: &Entity<EditorState>,
-        ev: &InputEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if matches!(ev, InputEvent::Change) {
-            self.sync_prompt_vars(window, cx);
-        }
-        self.on_change(state, ev, window, cx);
-    }
-
     fn on_url_event(
         &mut self,
         state: &Entity<InputState>,
@@ -321,7 +372,7 @@ impl ItemEditor {
     /// keeping values already typed for names that remain.
     fn sync_prompt_vars(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Fields::Prompt { body, vars, error, .. } = &mut self.fields else { return };
-        let src = value(body, cx);
+        let src = body.read(cx).markdown(cx);
         let wanted: Vec<(String, Option<String>)> = prompt::variables(&src)
             .into_iter()
             .map(|v| (v.name.to_owned(), v.default.map(str::to_owned)))
@@ -383,18 +434,16 @@ impl ItemEditor {
                 body: blocks.read(cx).markdown(cx),
                 tags: tag_list,
             }),
-            Fields::Bookmark { url, note, favicon, .. } => Item::Bookmark(Bookmark {
+            Fields::Bookmark { url, note, favicon, description, .. } => Item::Bookmark(Bookmark {
                 url: value(url, cx).trim().to_owned(),
                 title: (!title.is_empty()).then_some(title),
                 favicon: favicon.clone(),
+                description: description.clone(),
                 note: value(note, cx),
                 tags: tag_list.clone(),
             }),
-            Fields::Snippet { description, files, .. } => {
-                let slug = match &self.last_saved {
-                    Item::Snippet(s) => s.slug.clone(),
-                    _ => None,
-                };
+            Fields::Snippet { description, files, slug, .. } => {
+                let slug = Some(value(slug, cx).trim().to_owned()).filter(|s| !s.is_empty());
                 Item::Snippet(Snippet {
                     title,
                     description: value(description, cx),
@@ -413,7 +462,7 @@ impl ItemEditor {
             Fields::Prompt { description, body, .. } => Item::Prompt(Prompt {
                 title,
                 description: value(description, cx),
-                body: value(body, cx),
+                body: body.read(cx).markdown(cx),
                 tags: tag_list.clone(),
             }),
         }
@@ -455,7 +504,7 @@ impl ItemEditor {
 
     fn apply_meta(&mut self, result: anyhow::Result<ayn_core::linkmeta::LinkMeta>, cx: &mut Context<Self>) {
         let title_state = self.title.clone();
-        let Fields::Bookmark { fetch, favicon, icon_path, .. } = &mut self.fields else { return };
+        let Fields::Bookmark { fetch, favicon, icon_path, description, .. } = &mut self.fields else { return };
         match result {
             Ok(meta) => {
                 *fetch = Fetch::Idle;
@@ -464,6 +513,9 @@ impl ItemEditor {
                     self.pending_title = Some(t);
                 }
                 *icon_path = None;
+                // An empty string marks "fetched, page has no description" so
+                // the link is not fetched again on every open.
+                *description = Some(meta.description.clone().unwrap_or_default());
                 *favicon = meta.favicon.clone();
                 if let Some(url) = meta.favicon {
                     self.load_icon(url, cx);
@@ -514,7 +566,7 @@ impl ItemEditor {
         let Fields::Prompt { body, vars, error, .. } = &mut self.fields else { return };
         let values: HashMap<String, String> =
             vars.iter().map(|(n, s)| (n.to_string(), value(s, cx))).collect();
-        match prompt::render(&value(body, cx), &values) {
+        match prompt::render(&body.read(cx).markdown(cx), &values) {
             Ok(text) => {
                 *error = None;
                 self.copy(0, text, cx);
@@ -703,6 +755,7 @@ impl ItemEditor {
     }
 
     fn render_tags(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tags_open = self.tags_open.clone();
         let state = self.tags.clone();
         let known = self.known_tags.clone();
         let editor = cx.entity().downgrade();
@@ -712,7 +765,8 @@ impl ItemEditor {
             .search_placeholder("Find or create a tag")
             // Selected tags as dot chips, then the add button; any click opens
             // the list to pick, remove or create tags.
-            .render_trigger(|trigger, _, cx| {
+            .render_trigger(move |trigger, _, cx| {
+                tags_open.set(trigger.is_open());
                 let theme = cx.theme().clone();
                 h_flex()
                     .flex_wrap()
@@ -722,6 +776,9 @@ impl ItemEditor {
                         h_flex()
                             .h(px(26.))
                             .px_2p5()
+                            // Pull the hover pill left so its icon lines up with
+                            // the title text; the padding only shows on hover.
+                            .when(trigger.selection().is_empty(), |el| el.ml(px(-10.)))
                             .gap_1p5()
                             .rounded(px(999.))
                             .cursor_pointer()
@@ -775,8 +832,9 @@ impl ItemEditor {
         let Fields::Bookmark { url, note, icon_path, fetch, .. } = &self.fields else { unreachable!() };
         let url_text = value(url, cx);
 
-        // Fixed 16px box so the row does not shift when the icon arrives.
-        let icon = div().size_4().flex_none().map(|el| match icon_path {
+        // Favicon sits inside the URL field so the field keeps the page's left
+        // edge; a fixed 16px box keeps the text from shifting when it arrives.
+        let icon = div().size_4().flex_none().mr_2().map(|el| match icon_path {
             Some(p) => el.child(img(p.clone()).size_4()),
             None => el.child(div().size_4().rounded_sm().bg(theme.muted)),
         });
@@ -793,8 +851,7 @@ impl ItemEditor {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(icon)
-                    .child(div().flex_1().child(Input::new(url).aria_label("URL")))
+                    .child(div().flex_1().child(Input::new(url).prefix(icon).aria_label("URL")))
                     .child(
                         ui::icon_pill("refetch")
                             .ghost()
@@ -817,75 +874,362 @@ impl ItemEditor {
     }
 
     fn render_snippet(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Fields::Snippet { description, files, active } = &self.fields else { unreachable!() };
-        let active = *active;
-        let multi = files.len() > 1;
+        let Fields::Snippet { description, files, active, slug, manual, pm, expanded, code_open, scroll } = &self.fields else {
+            unreachable!()
+        };
+        let (active, manual, pm, expanded, code_open) = (*active, *manual, *pm, *expanded, *code_open);
+        let theme = cx.theme().clone();
+        let saved = match &self.last_saved {
+            Item::Snippet(s) => s.clone(),
+            _ => Snippet::default(),
+        };
 
-        let mut tabs = h_flex().gap_1();
-        if multi {
-            for (ix, f) in files.iter().enumerate() {
-                let label = value(&f.path, cx);
-                let label = if label.is_empty() { format!("File {}", ix + 1) } else { label };
-                tabs = tabs.child(
-                    ui::pill(("file", ix))
-                        .ghost()
-                        .label(label)
-                        .selected(ix == active)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Fields::Snippet { active, .. } = &mut this.fields {
-                                *active = ix;
-                                cx.notify();
-                            }
-                        })),
-                );
-            }
+        // ---- preview stage ----
+        let stage_h = if expanded { None } else { Some(px(DETAIL_STAGE_H)) };
+        let stage = self.render_stage(&saved, scroll.clone(), stage_h, &theme, cx);
+        if expanded {
+            return div().size_full().px_6().pb_6().child(stage).into_any_element();
         }
-        tabs = tabs.child(
-            ui::pill("add-file")
-                .ghost()
-                .icon(IconName::FilePlus)
-                .label("Add file")
-                .on_click(cx.listener(|this, _, window, cx| this.add_file(window, cx))),
-        );
 
+        // ---- code panel: file tabs, copy, path/language, editor ----
+        let mut tabs = h_flex().p_1().gap_1().rounded(px(999.)).bg(theme.muted);
+        for (ix, f) in files.iter().enumerate() {
+            let path = value(&f.path, cx);
+            let name = path.rsplit('/').next().filter(|n| !n.is_empty()).map(str::to_owned).unwrap_or_else(|| format!("File {}", ix + 1));
+            tabs = tabs.child(
+                ui::pill(("file", ix))
+                    .ghost()
+                    .h(px(28.))
+                    .px_3()
+                    .text_size(rems(0.833))
+                    .label(name)
+                    .selected(ix == active)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Fields::Snippet { active, .. } = &mut this.fields {
+                            *active = ix;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
         let file = &files[active];
         let content = value(&file.content, cx);
+        let lines = content.lines().count().max(1);
         let copied = self.copied == Some(active);
-        let file_bar = h_flex()
+        let code_panel = v_flex()
+            .p_2()
             .gap_2()
-            .child(div().flex_1().child(Input::new(&file.path).aria_label("File path")))
-            .child(div().w(rems(7.)).child(Input::new(&file.language).aria_label("Language")))
-            .when(multi, |el| {
-                el.child(
-                    ui::icon_pill("remove-file")
-                        .ghost()
-                        .icon(IconName::X)
-                        .tooltip("Remove this file")
-                        .on_click(cx.listener(move |this, _, _, cx| this.remove_file(active, cx))),
-                )
-            })
+            .rounded(px(20.))
+            .bg(theme.colors.list.opacity(0.0))
             .child(
-                ui::pill("copy")
-                    .primary()
-                    .icon(if copied { IconName::Check } else { IconName::Copy })
-                    .label(if copied { "Copied" } else { "Copy" })
-                    .on_click(cx.listener(move |this, _, _, cx| this.copy(active, content.clone(), cx))),
-            );
+                h_flex()
+                    .gap_2()
+                    .child(tabs)
+                    .child(
+                        ui::icon_pill("add-file")
+                            .ghost()
+                            .icon(IconName::FilePlus)
+                            .tooltip("Add file")
+                            .on_click(cx.listener(|this, _, window, cx| this.add_file(window, cx))),
+                    )
+                    .child(div().flex_1())
+                    .when(files.len() > 1, |el| {
+                        el.child(
+                            ui::icon_pill("remove-file")
+                                .ghost()
+                                .icon(IconName::X)
+                                .tooltip("Remove this file")
+                                .on_click(cx.listener(move |this, _, _, cx| this.remove_file(active, cx))),
+                        )
+                    })
+                    .child(
+                        ui::icon_pill("copy")
+                            .ghost()
+                            .icon(if copied { IconName::Check } else { IconName::Copy })
+                            .tooltip(if copied { "Copied" } else { "Copy code" })
+                            .on_click(cx.listener(move |this, _, _, cx| this.copy(active, content.clone(), cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&file.path).aria_label("File path")))
+                    .child(div().w(rems(7.)).child(Input::new(&file.language).aria_label("Language"))),
+            )
+            .child({
+                // Full height (no inner scroll); long code folds to FOLD_LINES
+                // behind a fade until "Show code".
+                let panel_bg = theme.colors.list.blend(theme.muted.opacity(0.5));
+                let foldable = lines > ui::FOLD_LINES;
+                let shown = if foldable && !code_open { ui::FOLD_LINES } else { lines };
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .relative()
+                            .p_3()
+                            .rounded(px(14.))
+                            .overflow_hidden()
+                            .bg(panel_bg)
+                            .child(Styled::h(
+                                Editor::new(&file.content).bordered(false).appearance(false),
+                                px(shown as f32 * 20. + 24.),
+                            ))
+                            .when(foldable && !code_open, |el| {
+                                el.child(ui::fold_fade(
+                                    panel_bg,
+                                    ui::pill("show-code")
+                                        .h(px(30.))
+                                        .text_size(rems(0.833))
+                                        .label(format!("Show code ({lines} lines)"))
+                                        .on_click(cx.listener(|this, _, _, cx| this.set_code_open(true, cx))),
+                                ))
+                            }),
+                    )
+                    .when(foldable && code_open, |el| {
+                        el.child(
+                            h_flex().justify_center().child(
+                                ui::pill("hide-code")
+                                    .ghost()
+                                    .h(px(30.))
+                                    .text_size(rems(0.833))
+                                    .label("Hide code")
+                                    .on_click(cx.listener(|this, _, _, cx| this.set_code_open(false, cx))),
+                            ),
+                        )
+                    })
+            });
 
-        v_flex()
+        // ---- install ----
+        let install = self.render_install(&saved, slug, manual, pm, &theme, cx);
+
+        div()
+            .id("snippet-scroll")
             .size_full()
-            .px_6()
-            .pb_4()
-            .gap_3()
-            .child(Input::new(description).aria_label("Description"))
-            .child(tabs)
-            .child(file_bar)
-            .child(div().flex_1().min_h_0().child(Editor::new(&file.content).bordered(false).h_full()))
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .child(
+                v_flex()
+                    .px_6()
+                    .pb_8()
+                    .gap_5()
+                    .child(Input::new(description).aria_label("Description"))
+                    .child(stage)
+                    .child(code_panel)
+                    .child(install),
+            )
             .into_any_element()
     }
 
+    /// The live preview, or a note saying why there is none. While the tag
+    /// menu or a dialog is open, or the stage is scrolled partly out of view,
+    /// the native web view is hidden: it would draw over them.
+    fn render_stage(
+        &self,
+        saved: &Snippet,
+        scroll: ScrollHandle,
+        height: Option<Pixels>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = format!("detail-{}", self.id);
+        let frame = || {
+            div()
+                .relative()
+                .w_full()
+                .map(|el| match height {
+                    Some(h) => el.h(h),
+                    None => el.size_full(),
+                })
+                .rounded(px(20.))
+                .overflow_hidden()
+                .bg(theme.background)
+        };
+        let note = |text: &'static str| {
+            frame()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme.muted_foreground)
+                .child(text)
+                .into_any_element()
+        };
+        if !preview::enabled() {
+            return note(if preview::platform_supported() {
+                "Live preview is turned off (AYN_NO_PREVIEW is set)."
+            } else {
+                "Live preview is available on Windows and macOS."
+            });
+        }
+        if !preview::is_previewable(saved) {
+            return note("Live preview shows React components (.tsx / .jsx files).");
+        }
+        let previews = Previews::get(cx);
+        let Some(html) = preview::page(saved, &previews.library.borrow(), cx.theme().mode.is_dark(), true, 20.) else {
+            return note("Live preview shows React components (.tsx / .jsx files).");
+        };
+        let blocked = self.confirm_delete || self.tags_open.get();
+        frame()
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        let viewport = scroll.bounds();
+                        let fully_visible = viewport.size.height <= px(0.)
+                            || (bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom());
+                        let mut host = previews.host.borrow_mut();
+                        if blocked || !fully_visible {
+                            host.hide(&key);
+                        } else {
+                            host.place(&key, &html, bounds, window);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .size_full(),
+            )
+            .into_any_element()
+    }
+
+    fn render_install(
+        &self,
+        saved: &Snippet,
+        slug: &Entity<InputState>,
+        manual: bool,
+        pm: usize,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let segment = |id: &'static str, label: &'static str, on: bool| {
+            ui::pill(id).ghost().h(px(30.)).px_3().text_size(rems(0.833)).label(label).selected(on)
+        };
+        let mode = h_flex()
+            .p_1()
+            .gap_1()
+            .rounded(px(999.))
+            .bg(theme.muted)
+            .child(segment("install-cli", "CLI", !manual).on_click(cx.listener(|this, _, _, cx| this.set_install(Some(false), None, cx))))
+            .child(segment("install-manual", "Manual", manual).on_click(cx.listener(|this, _, _, cx| this.set_install(Some(true), None, cx))));
+
+        let body: AnyElement = if !manual {
+            let item = value(slug, cx).trim().to_owned();
+            let command = install_command(PACKAGE_MANAGERS[pm], &item);
+            let copied = self.copied == Some(INSTALL_COPY_SLOT);
+            let mut pms = h_flex().gap_1();
+            for (ix, name) in PACKAGE_MANAGERS.iter().enumerate() {
+                pms = pms.child(
+                    ui::pill(("pm", ix))
+                        .ghost()
+                        .h(px(26.))
+                        .px_2p5()
+                        .text_size(rems(0.833))
+                        .label(*name)
+                        .selected(ix == pm)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_install(None, Some(ix), cx))),
+                );
+            }
+            let cmd = command.clone();
+            v_flex()
+                .p_2()
+                .gap_2()
+                .rounded(px(16.))
+                .bg(theme.muted.opacity(0.5))
+                .child(
+                    h_flex().gap_2().child(pms).child(div().flex_1()).child(
+                        ui::icon_pill("copy-install")
+                            .ghost()
+                            .icon(if copied { IconName::Check } else { IconName::Copy })
+                            .tooltip(if copied { "Copied" } else { "Copy command" })
+                            .disabled(item.is_empty())
+                            .on_click(cx.listener(move |this, _, _, cx| this.copy(INSTALL_COPY_SLOT, cmd.clone(), cx))),
+                    ),
+                )
+                .child(
+                    div()
+                        .px_4()
+                        .py_3()
+                        .rounded(px(12.))
+                        .bg(theme.background)
+                        .font_family(theme.mono_font_family.clone())
+                        .text_size(rems(0.833))
+                        .map(|el| {
+                            if item.is_empty() {
+                                el.text_color(theme.muted_foreground).child("Add the registry item below to get the install command.")
+                            } else {
+                                el.child(format!("$ {command}"))
+                            }
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .px_2()
+                        .child(div().flex_none().text_size(rems(0.833)).text_color(theme.muted_foreground).child("Registry item"))
+                        .child(div().flex_1().child(Input::new(slug).aria_label("Registry item"))),
+                )
+                .into_any_element()
+        } else {
+            let mut list = v_flex().gap_2();
+            for (ix, f) in saved.files.iter().enumerate() {
+                let slot = MANUAL_COPY_SLOT + ix;
+                let copied = self.copied == Some(slot);
+                let content = f.content.clone();
+                let path = if f.path.is_empty() { format!("File {}", ix + 1) } else { f.path.clone() };
+                list = list.child(
+                    h_flex()
+                        .p_3()
+                        .gap_3()
+                        .rounded(px(12.))
+                        .bg(theme.muted.opacity(0.5))
+                        .child(div().text_color(theme.muted_foreground).child("Create"))
+                        .child(div().flex_1().min_w_0().truncate().font_family(theme.mono_font_family.clone()).child(path))
+                        .child(
+                            ui::pill(("copy-manual", ix))
+                                .ghost()
+                                .h(px(30.))
+                                .text_size(rems(0.833))
+                                .icon(if copied { IconName::Check } else { IconName::Copy })
+                                .label(if copied { "Copied" } else { "Copy source" })
+                                .on_click(cx.listener(move |this, _, _, cx| this.copy(slot, content.clone(), cx))),
+                        ),
+                );
+            }
+            list.into_any_element()
+        };
+
+        v_flex()
+            .gap_3()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Install"))
+                    .child(div().text_color(theme.muted_foreground).child("Add it with the shadcn CLI, or copy the source manually.")),
+            )
+            // A row so the switch keeps its own width instead of stretching.
+            .child(h_flex().child(mode))
+            .child(body)
+    }
+
+    fn set_code_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if let Fields::Snippet { code_open, .. } = &mut self.fields {
+            *code_open = open;
+            cx.notify();
+        }
+    }
+
+    fn set_install(&mut self, manual: Option<bool>, pm: Option<usize>, cx: &mut Context<Self>) {
+        if let Fields::Snippet { manual: m, pm: p, .. } = &mut self.fields {
+            if let Some(v) = manual {
+                *m = v;
+            }
+            if let Some(v) = pm {
+                *p = v;
+            }
+            cx.notify();
+        }
+    }
+
     fn render_prompt(&self, theme: &Theme, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Fields::Prompt { description, body, vars, error } = &self.fields else { unreachable!() };
+        let Fields::Prompt { description, body, scroll, vars, error } = &self.fields else { unreachable!() };
         let copied = self.copied == Some(0);
 
         let form = if vars.is_empty() {
@@ -919,7 +1263,15 @@ impl ItemEditor {
             .pb_4()
             .gap_3()
             .child(Input::new(description).aria_label("Description"))
-            .child(div().flex_1().min_h(rems(8.)).child(Editor::new(body).bordered(false).h_full()))
+            .child(
+                div()
+                    .id("prompt-scroll")
+                    .flex_1()
+                    .min_h(rems(8.))
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+                    .child(div().max_w(rems(45.)).child(body.clone())),
+            )
             .child(form)
             .child(
                 h_flex()
@@ -937,5 +1289,18 @@ impl ItemEditor {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::install_command;
+
+    #[test]
+    fn shadcn_commands_per_package_manager() {
+        assert_eq!(install_command("bun", "@beui/number-ticker"), "bunx --bun shadcn@latest add @beui/number-ticker");
+        assert_eq!(install_command("npm", "@beui/x"), "npx shadcn@latest add @beui/x");
+        assert_eq!(install_command("pnpm", "@beui/x"), "pnpm dlx shadcn@latest add @beui/x");
+        assert_eq!(install_command("yarn", "https://r.dev/x.json"), "yarn dlx shadcn@latest add https://r.dev/x.json");
     }
 }

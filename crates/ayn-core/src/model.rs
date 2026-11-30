@@ -85,6 +85,10 @@ pub struct Bookmark {
     pub url: String,
     pub title: Option<String>,
     pub favicon: Option<String>,
+    /// Page summary from its `og:description` / `<meta name=description>`.
+    /// `None` until fetched; records from older versions have none.
+    #[serde(default)]
+    pub description: Option<String>,
     #[serde(default)]
     pub note: String,
     #[serde(default)]

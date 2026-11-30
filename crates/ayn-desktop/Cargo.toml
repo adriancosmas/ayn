@@ -5,11 +5,13 @@ edition.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
-ayn-core = { version = "0.2.0", path = "../ayn-core", features = ["html"] }
+async-channel = "2.5.0"
+ayn-core = { version = "0.3.0", path = "../ayn-core", features = ["html"] }
 dirs = "7.0.0"
 gpui-kit = { version = "0.11.0", features = ["tree-sitter-markdown", "tree-sitter-markdown-inline", "tree-sitter-rust", "tree-sitter-tsx", "tree-sitter-typescript", "tree-sitter-javascript", "tree-sitter-python", "tree-sitter-bash", "tree-sitter-css", "tree-sitter-html", "tree-sitter-go", "tree-sitter-sql", "tree-sitter-toml", "tree-sitter-yaml"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "ico", "jpeg", "gif", "webp", "bmp"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 ureq = { version = "3.5.2", features = ["json"] }
 url = "2.5.9"
@@ -17,3 +19,8 @@ uuid = "1.29.3"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+auto-launch = "0.6.0"
+global-hotkey = "0.10.0"
+wry = "0.58.2"

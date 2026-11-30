@@ -46,3 +46,26 @@
 - [x] auto detect codeblock
 - [x] can select language code block like notion
 - [x] revert the prompt page
+- [x] prompt show 4 grid, so the text can be longer
+- [x] smaller the tags size in prompt card preview
+- [x] move theme in settings
+- [x] make prompt input like notes too
+- [x] make the link cards like this (orca-paste-1796052057341-fe16f91f-b8b7-40a4-b63d-ea02320e0dfc.png)
+- [x] only show change keyboard shortcut change when its turned on
+- [x] make the code snippert look like this [https://designbookmark.com/motion](https://designbookmark.com/motion) use \`/reverse-engineering-anything\`
+- [x] release for Windows, Mac, and Linux
+- [x] handle when i have update version/app
+- [x] hide sync off text in sidebar (i want to run locally for now)
+- [x] fix space between title and tags in Prompt card
+- [x] copy button in Prompt preview card make it smaller a bit
+- [x] fix alignment in Add link page
+- [x] snippet didn't see preview component like in the designbookmark before, handle if i have '@/components' too when i paste from BeUI, ShadCN, React.bits, etc
+- [x] make the sinppet detail page like this (orca-paste-1796053012841-…png, orca-paste-1796053024006-…png)
+- [x] search bar: add padding right clear input icon and make it a bit larger
+- [x] general: every button/link cursor is pointer
+- [x] notes: show tags chips in notes preview card
+- [x] prompt (fix): prompt tags is cropped but normal in full screen
+- [x] Windows & Mac: allow user to start Ayn in startup
+- [x] Windows & Mac: allow user to create quick note by keyboard shortcut (ctrl + shift + space, popup window)
+- [x] codeblock: make codeblock full height and cut it with (show code) when it's too long
+- [x] snippet/cards: snippet component card is not rounded

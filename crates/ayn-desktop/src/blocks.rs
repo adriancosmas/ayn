@@ -440,6 +440,8 @@ pub struct NoteBlocks {
     scroll: ScrollHandle,
     /// Block to bring into view after the next layout.
     reveal: Option<usize>,
+    /// Long code blocks the user unfolded ("Show code").
+    code_open: std::collections::HashSet<usize>,
     /// Code block whose Copy button shows "Copied".
     copied: Option<usize>,
 }
@@ -474,7 +476,16 @@ fn end_position(text: &str) -> Position {
 impl NoteBlocks {
     pub fn new(markdown: &str, scroll: ScrollHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut this =
-            Self { blocks: Vec::new(), next_id: 0, slash: None, subs: HashMap::new(), scroll, reveal: None, copied: None };
+            Self {
+                blocks: Vec::new(),
+                next_id: 0,
+                slash: None,
+                subs: HashMap::new(),
+                scroll,
+                reveal: None,
+                copied: None,
+                code_open: Default::default(),
+            };
         for data in parse(markdown) {
             let block = this.make_block(data, window, cx);
             this.blocks.push(block);
@@ -1045,12 +1056,50 @@ impl Render for NoteBlocks {
                                         .on_click(cx.listener(move |this, _, _, cx| this.copy_code(id, cx))),
                                 ),
                         )
-                        // Sized to its lines: the editor would otherwise scroll
-                        // inside a fixed box and hide the code.
-                        .child(Styled::h(
-                            Editor::new(s).bordered(false).appearance(false),
-                            px(CODE_LINE_H * (self.text(b, cx).matches('\n').count() + 1) as f32 + 12.),
-                        ))
+                        // Sized to its lines (the editor would otherwise scroll inside
+                        // a fixed box); long code folds behind "Show code".
+                        .map(|el| {
+                            let lines = self.text(b, cx).matches('\n').count() + 1;
+                            let foldable = lines > ui::FOLD_LINES;
+                            let open = self.code_open.contains(&id);
+                            let shown = if foldable && !open { ui::FOLD_LINES } else { lines };
+                            el.child(
+                                div()
+                                    .relative()
+                                    .child(Styled::h(
+                                        Editor::new(s).bordered(false).appearance(false),
+                                        px(CODE_LINE_H * shown as f32 + 12.),
+                                    ))
+                                    .when(foldable && !open, |el| {
+                                        el.child(ui::fold_fade(
+                                            theme.muted,
+                                            ui::pill(("show-code", id))
+                                                .h(px(30.))
+                                                .text_size(rems(0.833))
+                                                .label(format!("Show code ({lines} lines)"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.code_open.insert(id);
+                                                    cx.notify();
+                                                })),
+                                        ))
+                                    }),
+                            )
+                            .when(foldable && open, |el| {
+                                el.child(
+                                    h_flex().justify_center().child(
+                                        ui::pill(("hide-code", id))
+                                            .ghost()
+                                            .h(px(30.))
+                                            .text_size(rems(0.833))
+                                            .label("Hide code")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.code_open.remove(&id);
+                                                cx.notify();
+                                            })),
+                                    ),
+                                )
+                            })
+                        })
                         .into_any_element()
                 }
                 Input::None => div().flex_1().py_3().child(div().h(px(1.)).bg(theme.muted)).into_any_element(),

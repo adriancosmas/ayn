@@ -4,5 +4,5 @@ members = ["crates/ayn-core", "crates/ayn-desktop", "crates/ayn-server"]
 
 # One version for the whole app; bump here and add a CHANGELOG.md entry.
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"

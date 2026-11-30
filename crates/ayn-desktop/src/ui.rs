@@ -187,7 +187,43 @@ pub fn tag_chip(name: SharedString, theme: &Theme) -> Div {
         .child(name)
 }
 
+/// Compact tag chip for dense places (prompt cards): one 1.2-scale step
+/// smaller than [`tag_chip`] (0.694rem, about 11px).
+pub fn tag_chip_small(name: SharedString, theme: &Theme) -> Div {
+    let dot = tag_color(&name, theme.mode.is_dark());
+    h_flex()
+        .h(px(20.))
+        .px_2()
+        .gap_1()
+        .flex_none()
+        .rounded(px(999.))
+        .bg(theme.muted)
+        .text_size(rems(0.694))
+        .child(div().size(px(5.)).rounded_full().bg(dot))
+        .child(name)
+}
+
 // ---- controls ---------------------------------------------------------------
+
+/// Code longer than this many lines is folded until "Show code".
+pub const FOLD_LINES: usize = 20;
+
+/// Fade over the bottom of folded code, holding the "Show code" button.
+/// `bg` is the panel colour the code sits on.
+pub fn fold_fade(bg: Hsla, button: impl IntoElement) -> Div {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(px(112.))
+        .flex()
+        .items_end()
+        .justify_center()
+        .pb_3()
+        .bg(linear_gradient(180., linear_color_stop(bg.opacity(0.), 0.), linear_color_stop(bg, 0.75)))
+        .child(button)
+}
 
 /// Every button in the app is a pill of this height.
 pub const BTN_H: f32 = 36.;
@@ -196,7 +232,7 @@ pub const BTN_H: f32 = 36.;
 pub const SEARCH_H: f32 = 44.;
 
 pub fn pill(id: impl Into<ElementId>) -> Button {
-    Button::new(id).rounded(ButtonRounded::Size(px(999.))).h(px(BTN_H)).text_size(text_base())
+    Button::new(id).rounded(ButtonRounded::Size(px(999.))).h(px(BTN_H)).text_size(text_base()).cursor_pointer()
 }
 
 /// Square pill for icon-only buttons, so it matches the others' height.

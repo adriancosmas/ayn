@@ -12,17 +12,27 @@ on screen serves one of those. No dashboard, no stats, no activity feed.
 
 - Floating sidebar card on the left (248px, 16px radius, inset 12px from
   the window, collapsible to a 60px icon column): app name, the four sections
-  8px apart, then sync status, Settings and the theme toggle at the bottom.
+  8px apart, then (only when a sync server is set up) sync status, an
+  "Update to vX" row when a release is available, and Settings at the bottom.
   The active row (section or Settings) shows its icon in the Filled weight.
 - Main area: section name as the page title, set close to the top edge; a
   44px pill search field (no focus ring) with the 44px New button beside it;
   then a grid of item cards.
-- Settings opens in the main area like a section: keyboard shortcuts on/off
-  (off: shortcuts do nothing and every key hint hides) and the app version.
+- Settings opens in the main area like a section: Theme (System / Light /
+  Dark), keyboard shortcuts on/off, the shortcut list (shown only while
+  shortcuts are on; off also hides every key hint), on Windows and macOS
+  "Open ayn when you sign in" and the quick note shortcut, and the version.
+- Quick note window (Ctrl+Shift+Space): title and the note block editor;
+  Cancel (Esc) and Save note (Ctrl/Cmd+Enter) bottom right.
+- Code over 20 lines (snippet detail, note code blocks) shows 20 lines under a
+  fade with "Show code (N lines)"; once open, "Hide code" sits below it.
+- Every clickable element uses the pointer cursor.
 - Cards are a fixed 196px tall, at least 200px wide; the column count follows
   the window width (4 at 1240px). A card shows the title, one muted detail
   line (host, language, description), and whole lines of preview text, never
   a half-cut line. Prompt cards list their variables at the bottom.
+- The Prompts grid caps at 4 columns so each card is wide enough for longer
+  prompt text; its tags use the compact chip (20px, 0.694rem).
 - Grid and item panel stop widening at 1440px and stay centred, so a
   full-screen window adds margin instead of stretching rows and search.
 - Clicking a card opens the item full-width in the main area, inside a
@@ -35,8 +45,8 @@ on screen serves one of those. No dashboard, no stats, no activity feed.
 
 ## Theme
 
-- Follows the OS setting until the user picks one with the sidebar toggle
-  (Ctrl+Shift+L); the choice is saved per device.
+- Settings > Theme: System follows the OS; Light or Dark overrides it. The
+  choice is saved per device. Ctrl+Shift+L still flips light/dark.
 - Two surface levels: the page background, and surfaces (sidebar, cards,
   item panel, search field) one step lighter in dark and white in light.
   Surfaces separate by colour, never by borders.
@@ -97,9 +107,11 @@ Generate with `scripts/gen_theme.py`.
 
 ## Components
 
-- Bookmark row: favicon (16px, sized box reserved so rows never shift),
-  title, host in muted text. While metadata is loading, show the URL as the
-  title; never a spinner in the row.
+- Link card (min 300px wide, 220px tall): 40px rounded tile holding the
+  favicon (or the title's first letter until it loads), title; the page's
+  own description (`og:description` / `meta description`, fetched with the
+  title) in three lines; small tag chips bottom-left; Open and Copy link
+  icon buttons bottom-right. Falls back to the user's note, then the host.
 - Note view (Notion-style): the note is a list of blocks edited in place and
   styled as they read; there is no preview mode. Blocks: text, Heading 1–3,
   bulleted, numbered, to-do, quote, code, divider.
@@ -119,9 +131,28 @@ Generate with `scripts/gen_theme.py`.
 - Icons: Reicon Outline (MIT, `assets/icons/LICENSE`), extracted by
   `scripts/gen_icons.py`. The component library's own internals (input
   clear button, editor fold arrows) still use its bundled Lucide set.
-- Snippet view: file tabs when there is more than one file, highlighted code,
-  one Copy button per file. Copy confirms inline ("Copied") for 1.5s.
-- Prompt view: body with `{{variables}}` highlighted; a form generated from
+- Snippet card, after designbookmark.com (tokens read from its CSS): 8px
+  padded panel, 20px radius; a 240px code stage (14px radius) with a 32px
+  round chip top-right that flips that card's stage between dark `#0A0A0A`
+  and light `#FFFFFF`; title (medium) and `language · path` (13px muted)
+  with an Open icon; two inset action buttons (36px, 8px radius, 13px
+  medium muted text that brightens on hover): Copy code and Copy for AI
+  (a prompt naming each file's path with its code). Min width 300px.
+- Live preview (Windows, macOS): a native web view laid over the stage. It
+  draws above everything GPUI draws, so it is hidden whenever its stage is
+  partly scrolled out, filtered out by search, or could be covered (tag menu,
+  delete dialog). The stage shows the code underneath while a preview loads.
+  The light/dark chip, replay and expand live inside the preview page.
+- Snippet detail: description; preview stage (380px, expandable to the
+  panel); code panel with file tabs (pill segment), add/remove file, copy,
+  path and language fields and the editor; Install: CLI / Manual segment,
+  package manager tabs (bun, npm, pnpm, yarn) over the `shadcn add` command
+  with copy and the registry item field, or a "Create `path`" row per file
+  with Copy source.
+- Prompt card tile: title and tag chips stacked tightly under the card, a
+  compact 28px Copy beside them.
+- Prompt view: the body uses the note block editor (same blocks, shortcuts
+  and `/` menu; stored as Markdown); a form generated from
   the variables; Copy renders the filled prompt. Missing required values are
   named in the error, not just outlined in red.
 

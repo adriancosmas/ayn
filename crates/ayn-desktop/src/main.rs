@@ -6,6 +6,10 @@ mod net;
 mod blocks;
 mod store;
 mod ui;
+mod preview;
+mod quicknote;
+mod system;
+mod update;
 
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::*;
@@ -71,6 +75,13 @@ fn main() -> anyhow::Result<()> {
 
     gpui_kit::application().with_assets(AppAssets).run(move |cx| {
         gpui_kit::init(cx);
+        // Live snippet previews: one web view host for the app, and a channel
+        // for the single message a preview may send ("expand").
+        let (preview_tx, preview_rx) = async_channel::unbounded();
+        cx.set_global(preview::Previews {
+            host: std::rc::Rc::new(std::cell::RefCell::new(preview::Host::new(preview_tx))),
+            library: Default::default(),
+        });
         if let Err(e) = cx.text_system().add_fonts(FONTS.iter().map(|f| (*f).into()).collect()) {
             eprintln!("fonts: {e:#}; using the system font");
         }
@@ -90,7 +101,7 @@ fn main() -> anyhow::Result<()> {
                 Some("dark") => Theme::change(ThemeMode::Dark, Some(window), cx),
                 _ => Theme::sync_system_appearance(Some(window), cx),
             }
-            cx.new(|cx| AppView::new(store, window, cx))
+            cx.new(|cx| AppView::new(store, preview_rx, window, cx))
         })
         .expect("open window");
         cx.activate(true);

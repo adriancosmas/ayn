@@ -9,6 +9,8 @@ use url::Url;
 pub struct LinkMeta {
     pub title: Option<String>,
     pub favicon: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 fn sel(s: &str) -> Selector {
@@ -33,6 +35,10 @@ pub fn parse(html: &str, page: &Url) -> LinkMeta {
     let title = meta("property", "og:title")
         .or_else(|| meta("name", "twitter:title"))
         .or_else(|| doc.select(&sel("title")).next().and_then(|t| clean(&t.text().collect::<String>())));
+
+    let description = meta("property", "og:description")
+        .or_else(|| meta("name", "description"))
+        .or_else(|| meta("name", "twitter:description"));
 
     let base = doc
         .select(&sel("base[href]"))
@@ -63,7 +69,7 @@ pub fn parse(html: &str, page: &Url) -> LinkMeta {
         .or_else(|| page.join("/favicon.ico").ok())
         .map(String::from);
 
-    LinkMeta { title, favicon }
+    LinkMeta { title, favicon, description }
 }
 
 #[cfg(test)]
@@ -78,12 +84,14 @@ mod tests {
     fn og_title_and_largest_icon() {
         let html = r#"<html><head>
             <title>Plain</title>
+            <meta name="description" content="A  short summary.">
             <meta property="og:title" content="  Open   Graph ">
             <link rel="icon" href="/fav-16.png" sizes="16x16">
             <link rel="icon" href="fav-64.png" sizes="64x64">
         </head></html>"#;
         let m = parse(html, &page());
         assert_eq!(m.title.as_deref(), Some("Open Graph"));
+        assert_eq!(m.description.as_deref(), Some("A short summary."));
         assert_eq!(m.favicon.as_deref(), Some("https://example.com/blog/fav-64.png"));
     }
 
