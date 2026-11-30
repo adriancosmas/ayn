@@ -1,0 +1,30 @@
+- [x] add motion
+- [x] add micro interaction
+- [x] add theme toggle
+- [x] button add rounded and same height
+- [x] collapse and expand sidebar with motion
+- [x] darkmode is neutral shade
+- [x] primary color is #1F06AC
+- [x] divide background and surface color
+- [x] use font family [https://fonts.google.com/specimen/Zalando+Sans?categoryFilters=Sans+Serif:%2FSans%2F*](https://fonts.google.com/specimen/Zalando+Sans?categoryFilters=Sans+Serif:%2FSans%2F*)
+- [x] remove any border
+- [x] notes only show preview (no need add label "preview"). expect user already know about markdown. just help with "/" command
+- [x] search bar is not same height with new button
+- [x] fix when window is full screen. adjust the content width
+- [x] use icon from here [https://reicon.dev/icons](https://reicon.dev/icons)
+- [x] theme button is full width
+- [x] adjust primary color when in dark mode
+- [x] use kbd component instead text (ctrl + 1, esc, etc)
+- [x] use this typescale:  --text-xs: 0.382rem;  --text-sm: 0.618rem;  --text-base: 1rem;  --text-lg: 1.618rem;  --text-xl: 2.618rem;  --text-2xl: 4.236rem;  --text-3xl: 6.854rem;  --text-4xl: 11.089rem;  --text-5xl: 17.942rem; (1 rem = 16)
+- [x] add setting menu to disable keyboard shortcut
+- [x] change to filled icon when the menu is active
+- [x] add space between search icon and text input
+- [x] add padding Y in search bar more, maintain the same height button add
+- [x] add space between menu again
+- [x] theme toggle text align left
+- [x] remove ring from search bar
+- [x] make the title is more upper
+- [x] handle when menu change blink a greenish color glitch
+- [x] notes only show preview when user type, no show preview when user not focus
+- [x] add tags with combobox component
+- [x] create changelog & versioning (add version app in setting too) then commit and push

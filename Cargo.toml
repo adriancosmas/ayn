@@ -1,0 +1,8 @@
+[workspace]
+resolver = "3"
+members = ["crates/ayn-core", "crates/ayn-desktop", "crates/ayn-server"]
+
+# One version for the whole app; bump here and add a CHANGELOG.md entry.
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
