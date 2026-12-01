@@ -34,6 +34,7 @@ impl QuickNote {
         let body = cx.new(|cx| NoteBlocks::new("", handle, window, cx));
         title.update(cx, |s, cx| s.focus(window, cx));
         // No traffic lights: Esc and Cmd+Enter are how this window closes.
+        #[cfg(target_os = "macos")]
         window.set_native_titlebar_visibility(false);
         let glass = store.pref("glass").as_deref() == Some("on");
         if glass {
