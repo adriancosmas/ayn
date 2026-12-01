@@ -69,3 +69,28 @@
 - [x] Windows & Mac: allow user to create quick note by keyboard shortcut (ctrl + shift + space, popup window)
 - [x] codeblock: make codeblock full height and cut it with (show code) when it's too long
 - [x] snippet/cards: snippet component card is not rounded
+- [x] allow user to pick the folder user want to save their data
+- [x] snippet: redesign the add snippet layout
+- [x] snippet (fix): html didn't get preview
+- [x] quick note: cmd + enter didn't save the note
+- [x] add tags in sidebar, so user can find anything related with the selected tags
+- [x] add date in notes, link, sinppet
+- [x] notes (add): the text is not full width. check screenshot
+- [x] allow add image in notes
+- [x] allow tab when user type '/todo' and then auto change to todo
+- [x] adjust back button be more visible
+- [x] sinppet: why there's a delay when show preview in preview cards?
+- [x] snippet: show tags instead of "snippet" in preview card
+- [x] remove add button in tags result
+- [x] add option liquid glass or blur transparent in setting
+- [x] glass blur not working
+- [x] add image in notes is not working
+- [x] notes preview card height more taller
+- [x] fix the text "tags" in sidebar, it's too small
+- [x] add Date in detail notes
+- [x] prompts preview make it 3 cards
+- [x] quick note: enter after the title moves into the note
+- [x] prompt detail page & notes detail page: edited text is not align
+- [x] prompt detail page: the text prompt is not full width
+- [x] prompt: remove field "when to use it"
+- [x] prompt: "add {{name}} ..." is align with button copy in the bottom

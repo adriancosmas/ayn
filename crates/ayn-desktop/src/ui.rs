@@ -203,6 +203,21 @@ pub fn tag_chip_small(name: SharedString, theme: &Theme) -> Div {
         .child(name)
 }
 
+/// Full date, "Dec 1, 2026", local time.
+pub fn date_full(ms: u64) -> String {
+    use chrono::{Local, TimeZone};
+    Local.timestamp_millis_opt(ms as i64).single().map(|d| d.format("%b %-d, %Y").to_string()).unwrap_or_default()
+}
+
+/// Last-edit date for cards: "Dec 1", with the year when it is not this one.
+/// Local time, from the record's clock stamp.
+pub fn date(ms: u64) -> String {
+    use chrono::{Datelike, Local, TimeZone};
+    let Some(when) = Local.timestamp_millis_opt(ms as i64).single() else { return String::new() };
+    let fmt = if when.year() == Local::now().year() { "%b %-d" } else { "%b %-d, %Y" };
+    when.format(fmt).to_string()
+}
+
 // ---- controls ---------------------------------------------------------------
 
 /// Code longer than this many lines is folded until "Show code".

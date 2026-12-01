@@ -4,7 +4,7 @@
 //! the server confirms it. Remote records are applied by HLC, so a local edit
 //! that is newer than the server copy survives a pull and is pushed next sync.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,6 +37,66 @@ pub fn now_ms() -> u64 {
 struct Inner {
     conn: Connection,
     clock: Clock,
+    path: PathBuf,
+}
+
+const DB_FILE: &str = "ayn.db";
+
+/// Where data lives unless the user picked a folder.
+fn default_dir() -> PathBuf {
+    dirs::data_dir().unwrap_or_else(|| ".".into()).join("ayn")
+}
+
+/// Holds the folder the user picked. It stays in the default folder because
+/// the database cannot say where the database is.
+fn pointer_file() -> PathBuf {
+    default_dir().join("data-dir")
+}
+
+/// Folder holding the database and the pictures of notes.
+pub fn data_dir() -> PathBuf {
+    db_path().parent().map(Path::to_owned).unwrap_or_default()
+}
+
+/// A picture path as stored in a note: relative to the data folder, or absolute.
+pub fn image_path(stored: &str) -> PathBuf {
+    let p = Path::new(stored);
+    if p.is_absolute() { p.to_owned() } else { data_dir().join(p) }
+}
+
+/// Save picture bytes (a pasted image) into `<data folder>/images` and return its stored path.
+pub fn import_image_bytes(ext: &str, bytes: &[u8]) -> Result<String> {
+    let name = format!("{}.{ext}", Uuid::now_v7());
+    let dir = data_dir().join("images");
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    std::fs::write(dir.join(&name), bytes).context("save the pasted image")?;
+    Ok(format!("images/{name}"))
+}
+
+/// Copy a picture into `<data folder>/images` and return its stored path.
+pub fn import_image(src: &Path) -> Result<String> {
+    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    anyhow::ensure!(
+        ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(&ext.as_str()),
+        "not a picture file: {}",
+        src.display()
+    );
+    let name = format!("{}.{ext}", Uuid::now_v7());
+    let dir = data_dir().join("images");
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    std::fs::copy(src, dir.join(&name)).with_context(|| format!("copy {}", src.display()))?;
+    Ok(format!("images/{name}"))
+}
+
+/// The database file: `AYN_DB`, else the folder picked in Settings, else the default.
+pub fn db_path() -> PathBuf {
+    if let Ok(p) = std::env::var("AYN_DB") {
+        return p.into();
+    }
+    match std::fs::read_to_string(pointer_file()) {
+        Ok(dir) if !dir.trim().is_empty() => Path::new(dir.trim()).join(DB_FILE),
+        _ => default_dir().join(DB_FILE),
+    }
 }
 
 #[derive(Clone)]
@@ -62,11 +122,47 @@ impl Store {
                 clock
             }
         };
-        Ok(Self(Arc::new(Mutex::new(Inner { conn, clock }))))
+        Ok(Self(Arc::new(Mutex::new(Inner { conn, clock, path: path.to_owned() }))))
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.0.lock().expect("store mutex poisoned")
+    }
+
+    /// Folder holding the database in use.
+    pub fn dir(&self) -> PathBuf {
+        let path = self.lock().path.clone();
+        path.parent().map(Path::to_owned).unwrap_or_default()
+    }
+
+    /// Make `dir` the data folder from the next launch. A database already
+    /// there is used as it is; otherwise a consistent copy of this one is made.
+    /// Returns whether an existing database was adopted.
+    pub fn move_to(&self, dir: &Path) -> Result<bool> {
+        let target = dir.join(DB_FILE);
+        let adopted = target.exists();
+        if !adopted {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+            let inner = self.lock();
+            // Pictures of notes live beside the database.
+            let images = inner.path.parent().map(Path::to_owned).unwrap_or_default().join("images");
+            if images.is_dir() {
+                std::fs::create_dir_all(dir.join("images"))?;
+                for entry in std::fs::read_dir(&images)?.flatten() {
+                    std::fs::copy(entry.path(), dir.join("images").join(entry.file_name()))?;
+                }
+            }
+            inner
+                .conn
+                .execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()])
+                .with_context(|| format!("copy data to {}", target.display()))?;
+        }
+        let pointer = pointer_file();
+        if let Some(parent) = pointer.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&pointer, dir.to_string_lossy().as_bytes()).context("remember the data folder")?;
+        Ok(adopted)
     }
 
     /// Live (not deleted) records of one kind, newest edit first.
@@ -169,7 +265,7 @@ impl Store {
         let mut inner = self.lock();
         let wall = now_ms();
         let mut changed = 0;
-        let Inner { conn, clock } = &mut *inner;
+        let Inner { conn, clock, .. } = &mut *inner;
         let tx = conn.transaction()?;
         for rec in records {
             clock.observe(rec.hlc, wall);
@@ -263,6 +359,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("a.db")).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn copy_keeps_records() {
+        let (_dir, store) = open();
+        let rec = store.save(None, note("kept")).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let copy = target.path().join(DB_FILE);
+        store.lock().conn.execute("VACUUM INTO ?1", [copy.to_string_lossy().as_ref()]).unwrap();
+        assert_eq!(Store::open(&copy).unwrap().get(rec.id).unwrap().unwrap().item, rec.item);
+        assert_eq!(store.dir(), _dir.path());
     }
 
     #[test]

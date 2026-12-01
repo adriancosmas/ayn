@@ -25,8 +25,21 @@ fn is_component_file(f: &SnippetFile) -> bool {
         || [".tsx", ".jsx"].iter().any(|ext| f.path.ends_with(ext))
 }
 
+/// Whether a file is a plain HTML document or fragment.
+pub fn is_html_file(f: &SnippetFile) -> bool {
+    let path = f.path.to_ascii_lowercase();
+    if f.language.eq_ignore_ascii_case("html") || [".html", ".htm"].iter().any(|ext| path.ends_with(ext)) {
+        return true;
+    }
+    // Pasted without a language or file type: markup that opens with a tag or
+    // comment is HTML (React files start with import/export).
+    let bare = f.language.trim().is_empty() && !path.rsplit('/').next().unwrap_or("").contains('.');
+    bare && f.content.trim_start().starts_with('<')
+}
+
 /// The file to render: a demo/preview/example/usage file if there is one,
-/// else the first component file. `None` when nothing is previewable.
+/// else the first component file, else the first HTML file. `None` when
+/// nothing is previewable.
 pub fn entry_file(sn: &Snippet) -> Option<&SnippetFile> {
     let candidates: Vec<&SnippetFile> = sn.files.iter().filter(|f| is_component_file(f)).collect();
     candidates
@@ -37,6 +50,29 @@ pub fn entry_file(sn: &Snippet) -> Option<&SnippetFile> {
         })
         .or_else(|| candidates.first())
         .copied()
+        .or_else(|| sn.files.iter().find(|f| is_html_file(f)))
+}
+
+/// Plain HTML shown as written. The stage styles go first so the snippet's own
+/// CSS wins: a background (the web view is transparent) and the rounded corners.
+fn html_page(src: &str, dark: bool, radius: f32) -> String {
+    let stage = if dark { "#0a0a0a" } else { "#ffffff" };
+    let fg = if dark { "#fafafa" } else { "#0a0a0a" };
+    let base = format!(
+        "<meta charset=\"utf-8\"><style>html{{background:{stage};color:{fg};clip-path:inset(0 round {radius}px)}}</style>"
+    );
+    let lower = src.to_ascii_lowercase();
+    // After the opening <head> or <html> tag, so a doctype stays first.
+    for tag in ["<head", "<html"] {
+        if let Some(open) = lower.match_indices(tag).map(|(i, _)| i).find(|&i| {
+            lower[i + tag.len()..].starts_with(|c: char| c == '>' || c.is_ascii_whitespace())
+        }) && let Some(end) = lower[open..].find('>')
+        {
+            let at = open + end + 1;
+            return format!("{}{base}{}", &src[..at], &src[at..]);
+        }
+    }
+    format!("<!doctype html><html><head>{base}</head><body>{src}</body></html>")
 }
 
 pub fn is_previewable(sn: &Snippet) -> bool {
@@ -59,6 +95,9 @@ fn key_for(f: &SnippetFile, sn_ix: usize, file_ix: usize) -> String {
 /// rectangular and transparent, so the card shows through the corners.
 pub fn page(sn: &Snippet, library: &[Snippet], dark: bool, detail: bool, radius: f32) -> Option<String> {
     let entry = entry_file(sn)?;
+    if !is_component_file(entry) {
+        return Some(html_page(&entry.content, dark, radius));
+    }
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     // `library` is newest first; insert oldest first so that when two saved
     // snippets share a path, the most recently edited one wins.
@@ -220,7 +259,7 @@ mod host {
     /// Creating a WebView2 runs a nested Windows message loop while it starts,
     /// and keystrokes delivered inside it are lost to the app. So views are
     /// created only after input has been quiet this long, a couple at a time.
-    const QUIET: Duration = Duration::from_millis(400);
+    const QUIET: Duration = Duration::from_millis(150);
 
     impl Host {
         pub fn new(messages: async_channel::Sender<(String, String)>) -> Self {
@@ -440,6 +479,22 @@ mod tests {
         assert!(entry_file(&sn).unwrap().path.ends_with("-demo.tsx"));
         let css = Snippet { files: vec![file("a.css", "css", "x")], ..Default::default() };
         assert!(entry_file(&css).is_none());
+    }
+
+    #[test]
+    fn html_snippet_previews_as_written() {
+        let sn = Snippet { files: vec![file("index.html", "html", "<h1>Hi</h1>")], ..Default::default() };
+        assert!(crate::preview::is_previewable(&sn));
+        let html = page(&sn, &[], false, false, 14.).unwrap();
+        assert!(html.contains("<body><h1>Hi</h1></body>") && html.contains("#ffffff"));
+        let bare = Snippet { files: vec![file("", "", "<!-- demo -->\n<!doctype html><html><body>x</body></html>")], ..Default::default() };
+        assert!(crate::preview::is_previewable(&bare));
+        let full = Snippet {
+            files: vec![file("", "html", "<!DOCTYPE html><html><head><title>x</title></head><body>b</body></html>")],
+            ..Default::default()
+        };
+        let html = page(&full, &[], true, false, 14.).unwrap();
+        assert!(html.starts_with("<!DOCTYPE html><html><head><meta"));
     }
 
     #[test]

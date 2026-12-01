@@ -18,7 +18,7 @@ use std::time::Duration;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
 use gpui_kit::component::input::{
-    Backspace, Editor, EditorState, Enter, Escape, InputEvent, MoveDown, MoveUp, Position,
+    Backspace, Editor, EditorState, Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Paste, Position,
     Textarea, TextareaState,
 };
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
@@ -42,6 +42,8 @@ pub enum BlockKind {
     Quote,
     Code(String),
     Divider,
+    /// Picture; the path is relative to the data folder (or absolute).
+    Image(String),
 }
 
 impl BlockKind {
@@ -108,6 +110,14 @@ fn line_kind(line: &str) -> Option<(BlockKind, &str)> {
     None
 }
 
+/// Path of a line that is only a Markdown image: `![alt](path)`.
+fn image_line(line: &str) -> Option<String> {
+    let t = line.trim();
+    let inner = t.strip_prefix("![")?.strip_suffix(')')?;
+    let (_, path) = inner.split_once("](")?;
+    (!path.trim().is_empty()).then(|| path.trim().to_owned())
+}
+
 fn is_divider(line: &str) -> bool {
     matches!(line.trim(), "---" | "***" | "___")
 }
@@ -128,6 +138,10 @@ pub fn parse(md: &str) -> Vec<BlockData> {
                 body.push(l);
             }
             out.push(BlockData::new(BlockKind::Code(lang.trim().to_owned()), body.join("\n")));
+            continue;
+        }
+        if let Some(path) = image_line(line) {
+            out.push(BlockData::new(BlockKind::Image(path), ""));
             continue;
         }
         if is_divider(line) {
@@ -154,6 +168,7 @@ pub fn parse(md: &str) -> Vec<BlockData> {
             if next.trim().is_empty()
                 || line_kind(next).is_some()
                 || is_divider(next)
+                || image_line(next).is_some()
                 || next.trim_start().starts_with("```")
             {
                 break;
@@ -198,6 +213,7 @@ pub fn to_markdown(blocks: &[BlockData]) -> String {
             }
             BlockKind::Code(lang) => out.push_str(&format!("```{lang}\n{}\n```", b.text)),
             BlockKind::Divider => out.push_str("---"),
+            BlockKind::Image(path) => out.push_str(&format!("![]({path})")),
         }
     }
     out.trim_end().to_owned()
@@ -360,6 +376,7 @@ const COMMANDS: &[Command] = &[
     ("quote", "Quote", || BlockKind::Quote),
     ("code", "Code", || BlockKind::Code(String::new())),
     ("divider", "Divider", || BlockKind::Divider),
+    ("image", "Image", || BlockKind::Image(String::new())),
 ];
 
 /// Commands matching the text typed after `/`.
@@ -521,7 +538,7 @@ impl NoteBlocks {
         let mut lang_for_block = None;
         let mut applied_for_block = String::new();
         let input = match &data.kind {
-            BlockKind::Divider => Input::None,
+            BlockKind::Divider | BlockKind::Image(_) => Input::None,
             BlockKind::Code(lang) => {
                 let (lang, text) = (lang.clone(), data.text.clone());
                 let state = cx.new(|cx| {
@@ -627,14 +644,14 @@ impl NoteBlocks {
     fn convert(&mut self, id: usize, kind: BlockKind, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.index(id) else { return };
         self.slash = None;
-        let needs_new_input = matches!(kind, BlockKind::Code(_) | BlockKind::Divider)
+        let needs_new_input = matches!(kind, BlockKind::Code(_) | BlockKind::Divider | BlockKind::Image(_))
             || !matches!(self.blocks[ix].input, Input::Text(_));
         if needs_new_input {
             self.subs.remove(&id);
             let block = self.build(id, BlockData::new(kind.clone(), text.clone()), window, cx);
             self.blocks[ix] = block;
-            if kind == BlockKind::Divider {
-                // A divider is not editable: continue in a paragraph below it.
+            if matches!(kind, BlockKind::Divider | BlockKind::Image(_)) {
+                // A divider or picture is not editable: continue in a paragraph below it.
                 let para = self.make_block(BlockData::new(BlockKind::Paragraph, ""), window, cx);
                 let pid = para.id;
                 self.blocks.insert(ix + 1, para);
@@ -768,7 +785,7 @@ impl NoteBlocks {
         }
         let prev = &self.blocks[ix - 1];
         match (&prev.kind, &prev.input) {
-            (BlockKind::Divider, _) => {
+            (BlockKind::Divider | BlockKind::Image(_), _) => {
                 let pid = prev.id;
                 self.subs.remove(&pid);
                 self.blocks.remove(ix - 1);
@@ -821,7 +838,108 @@ impl NoteBlocks {
         let matches = commands(slash_query(&text).unwrap_or(""));
         let Some(&cmd) = matches.get(selected) else { return };
         let kind = (COMMANDS[cmd].2)();
+        if matches!(kind, BlockKind::Image(_)) {
+            self.pick_image(id, window, cx);
+            return;
+        }
         self.convert(id, kind, String::new(), window, cx);
+    }
+
+    /// Focus the first editable block (Enter in the title lands here).
+    pub fn focus_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.blocks.first().map(|b| b.id) {
+            self.focus_block(id, true, window, cx);
+        }
+    }
+
+    /// Put a picture after block `id`; an empty paragraph is turned into it.
+    fn insert_image_after(&mut self, id: usize, rel: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.index(id) else { return };
+        let empty_paragraph = self.blocks[ix].kind == BlockKind::Paragraph && self.text(&self.blocks[ix], cx).is_empty();
+        if empty_paragraph {
+            self.convert(id, BlockKind::Image(rel), String::new(), window, cx);
+            return;
+        }
+        let picture = self.make_block(BlockData::new(BlockKind::Image(rel), ""), window, cx);
+        let para = self.make_block(BlockData::new(BlockKind::Paragraph, ""), window, cx);
+        let pid = para.id;
+        self.blocks.insert(ix + 1, para);
+        self.blocks.insert(ix + 1, picture);
+        self.focus_new(pid, false, window, cx);
+        cx.emit(NoteBlocksEvent::Changed);
+        cx.notify();
+    }
+
+    /// Paste: a copied picture (or picture file) becomes an image block.
+    /// Returns false when the clipboard holds no picture, so text pastes as usual.
+    fn paste_image(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else { return false };
+        for entry in item.entries() {
+            let saved = match entry {
+                ClipboardEntry::Image(image) => {
+                    let ext = match image.format {
+                        ImageFormat::Png => "png",
+                        ImageFormat::Jpeg => "jpg",
+                        ImageFormat::Webp => "webp",
+                        ImageFormat::Gif => "gif",
+                        ImageFormat::Bmp => "bmp",
+                        _ => continue,
+                    };
+                    crate::store::import_image_bytes(ext, &image.bytes)
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    match paths.paths().iter().map(|p| crate::store::import_image(p)).find_map(Result::ok) {
+                        Some(rel) => Ok(rel),
+                        None => continue,
+                    }
+                }
+                _ => continue,
+            };
+            match saved {
+                Ok(rel) => {
+                    self.insert_image_after(id, rel, window, cx);
+                    return true;
+                }
+                Err(e) => eprintln!("image: {e:#}"),
+            }
+        }
+        false
+    }
+
+    /// Picture files dropped on the note go at its end.
+    fn drop_images(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        for path in paths.paths() {
+            let Some(last) = self.blocks.last().map(|b| b.id) else { return };
+            match crate::store::import_image(path) {
+                Ok(rel) => self.insert_image_after(last, rel, window, cx),
+                Err(e) => eprintln!("image: {e:#}"),
+            }
+        }
+    }
+
+    /// Ask for a picture file, copy it into the data folder and show it here.
+    fn pick_image(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.slash = None;
+        cx.notify();
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Insert image".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(src) = paths.into_iter().next() else { return };
+            match crate::store::import_image(&src) {
+                Ok(rel) => {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.convert(id, BlockKind::Image(rel), String::new(), window, cx)
+                    });
+                }
+                Err(e) => eprintln!("image: {e:#}"),
+            }
+        })
+        .detach();
     }
 
     /// Clicking empty space below the blocks continues writing at the end.
@@ -1102,7 +1220,21 @@ impl Render for NoteBlocks {
                         })
                         .into_any_element()
                 }
-                Input::None => div().flex_1().py_3().child(div().h(px(1.)).bg(theme.muted)).into_any_element(),
+                Input::None => match &b.kind {
+                    BlockKind::Image(path) => div()
+                        .flex_1()
+                        .min_w_0()
+                        .py_2()
+                        .child(
+                            img(crate::store::image_path(path))
+                                .w_full()
+                                .max_h(px(520.))
+                                .rounded(px(12.))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .into_any_element(),
+                    _ => div().flex_1().py_3().child(div().h(px(1.)).bg(theme.muted)).into_any_element(),
+                },
             };
 
             // The grip sits on the first line of its block.
@@ -1181,6 +1313,18 @@ impl Render for NoteBlocks {
                             cx.stop_propagation();
                         }
                     }))
+                    .capture_action(cx.listener(move |this, _: &Paste, window, cx| {
+                        if this.paste_image(id, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(move |this, _: &IndentInline, window, cx| {
+                        // Tab picks the highlighted `/` command, like Enter.
+                        if let Some(selected) = this.slash.as_ref().filter(|s| s.block == id).map(|s| s.selected) {
+                            this.apply_slash(id, selected, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .capture_action(cx.listener(move |this, _: &Escape, _, cx| {
                         if this.slash.as_ref().is_some_and(|s| s.block == id) {
                             this.slash = None;
@@ -1208,7 +1352,11 @@ impl Render for NoteBlocks {
             );
         }
 
-        v_flex().w_full().child(list).child(
+        v_flex()
+            .w_full()
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.drop_images(paths, window, cx)))
+            .child(list)
+            .child(
             div()
                 .id("below-blocks")
                 .w_full()
@@ -1292,6 +1440,15 @@ mod tests {
         assert_eq!(shortcut(&Paragraph, "a - b"), None);
         assert_eq!(shortcut(&Paragraph, " - x"), None);
         assert_eq!(shortcut(&Heading(1), "# x"), None);
+    }
+
+    #[test]
+    fn images_round_trip() {
+        let md = "before\n\n![](images/a.png)\n\nafter";
+        let blocks = parse(md);
+        assert_eq!(blocks[1].kind, BlockKind::Image("images/a.png".into()));
+        assert_eq!(to_markdown(&blocks), md);
+        assert_eq!(parse("![alt](/x/y.png)")[0].kind, BlockKind::Image("/x/y.png".into()));
     }
 
     #[test]

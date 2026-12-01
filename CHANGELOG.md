@@ -5,11 +5,48 @@ All notable changes to ayn are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 The version lives once, in the workspace `Cargo.toml` (`[workspace.package]`),
-and every crate inherits it. To release: bump it there, move the
+and every crate inherits it (also change the `ayn-core` version in the
+desktop and server `Cargo.toml` to match). To release: bump it there, move the
 `Unreleased` entries under a new version heading with the date, and tag the
 commit `vX.Y.Z`. The desktop app shows the version in Settings.
 
 ## [Unreleased]
+
+## [0.4.0] - 2026-12-01
+
+### Added
+
+- The program is now called Ayn (`Ayn.exe`, `Ayn.app`, `./Ayn`) and has an
+  app icon. `BUILD.md` explains how to build and package it, and
+  `scripts/package_macos.sh` makes the macOS app.
+- Tags in the sidebar: pick one to list every note, link, snippet and prompt
+  that carries it, laid out as a masonry.
+- Last-edit dates on note, link and snippet cards, and "Edited" under the
+  title in the item view.
+- Images in notes: `/image`, paste (Cmd/Ctrl+V) or drop a picture file. They
+  are copied into the data folder (`images/`) and do not sync to the server.
+- Settings: choose the data folder, a glass (blurred, see-through) window,
+  and your own quick note shortcut.
+- Typing `/todo` then Tab turns the block into a to-do.
+- HTML snippets get a live preview.
+- Snippet "Copy for AI" writes a ready prompt for a coding agent.
+- Quick note: Enter in the title moves into the note, and the window has no
+  title bar buttons.
+
+### Changed
+
+- Notes and prompts lists are three cards across; note cards are taller.
+- Snippet cards and previews are taller and show tags under the title.
+- Notes and prompts use the full width; the prompt "When to use it" field is
+  gone.
+- Back is a filled button. On macOS the title bar is transparent and the
+  traffic lights sit on the sidebar.
+
+### Fixed
+
+- Quick note: Cmd/Ctrl+Enter saves; the shortcut opens the window when Ayn is
+  in the background.
+- Snippet previews appear sooner.
 
 ## [0.3.0] - 2026-12-01
 

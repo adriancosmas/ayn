@@ -63,15 +63,8 @@ impl AssetSource for AppAssets {
     }
 }
 
-fn db_path() -> std::path::PathBuf {
-    if let Ok(p) = std::env::var("AYN_DB") {
-        return p.into();
-    }
-    dirs::data_dir().unwrap_or_else(|| ".".into()).join("ayn").join("ayn.db")
-}
-
 fn main() -> anyhow::Result<()> {
-    let store = Store::open(db_path())?;
+    let store = Store::open(store::db_path())?;
 
     gpui_kit::application().with_assets(AppAssets).run(move |cx| {
         gpui_kit::init(cx);
@@ -90,7 +83,12 @@ fn main() -> anyhow::Result<()> {
         keys::bind_all(cx, &keys::load(&store));
 
         let options = WindowOptions {
-            titlebar: Some(TitlebarOptions { title: Some("ayn".into()), ..Default::default() }),
+            // macOS: no title bar strip; the traffic lights sit on the sidebar.
+            titlebar: Some(TitlebarOptions {
+                title: Some("Ayn".into()),
+                appears_transparent: cfg!(target_os = "macos"),
+                traffic_light_position: cfg!(target_os = "macos").then(|| point(px(28.), px(26.))),
+            }),
             window_bounds: Some(WindowBounds::centered(None, size(px(1240.), px(780.)), cx)),
             ..Default::default()
         };

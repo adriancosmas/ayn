@@ -4,8 +4,8 @@
 
 use ayn_core::{Item, Note};
 use gpui_kit::component::button::ButtonVariants;
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::input::{Enter, Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -14,6 +14,8 @@ use crate::store::Store;
 use crate::ui;
 
 pub struct QuickNote {
+    /// Glass window on (Settings): blurred, see-through.
+    glass: bool,
     store: Store,
     title: Entity<InputState>,
     body: Entity<NoteBlocks>,
@@ -21,6 +23,7 @@ pub struct QuickNote {
     error: Option<SharedString>,
     /// Tells the main window a note was added, so its list can refresh.
     saved: async_channel::Sender<()>,
+    _title_sub: Subscription,
 }
 
 impl QuickNote {
@@ -30,7 +33,19 @@ impl QuickNote {
         let handle = scroll.clone();
         let body = cx.new(|cx| NoteBlocks::new("", handle, window, cx));
         title.update(cx, |s, cx| s.focus(window, cx));
-        Self { store, title, body, scroll, error: None, saved }
+        // No traffic lights: Esc and Cmd+Enter are how this window closes.
+        window.set_native_titlebar_visibility(false);
+        let glass = store.pref("glass").as_deref() == Some("on");
+        if glass {
+            window.set_background_appearance(WindowBackgroundAppearance::Blurred);
+        }
+        // Enter in the title moves on to the note.
+        let _title_sub = cx.subscribe_in(&title, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.body.update(cx, |body, cx| body.focus_start(window, cx));
+            }
+        });
+        Self { glass, store, title, body, scroll, error: None, saved, _title_sub }
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -60,13 +75,19 @@ pub fn open(
     saved: async_channel::Sender<()>,
     cx: &mut App,
 ) -> Option<WindowHandle<QuickNote>> {
+    // Pressed from another app: bring ayn forward or the window opens behind it.
+    cx.activate(true);
     if let Some(handle) = existing
         && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
     {
         return Some(handle);
     }
     let options = WindowOptions {
-        titlebar: Some(TitlebarOptions { title: Some("Quick note".into()), ..Default::default() }),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Quick note".into()),
+            appears_transparent: cfg!(target_os = "macos"),
+            ..Default::default()
+        }),
         window_bounds: Some(WindowBounds::centered(None, size(px(620.), px(420.)), cx)),
         focus: true,
         show: true,
@@ -85,17 +106,33 @@ pub fn open(
 
 impl Render for QuickNote {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+        let mut theme = cx.theme().clone();
+        if self.glass {
+            // Same as the main window: the root's solid colour goes see-through.
+            if cx.theme().tokens.background.color.a > 0.6 {
+                Theme::update(cx, |t| t.tokens.background = t.tokens.background.color.opacity(0.55).into());
+                cx.notify();
+            }
+            theme.colors.list = theme.colors.list.opacity(0.6);
+        }
         let save_keys = if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" };
         v_flex()
             .size_full()
             .p_5()
             .gap_3()
-            .bg(theme.colors.list)
+            .when(!self.glass, |el| el.bg(theme.colors.list))
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
             // Captured before the editor sees the keys: Ctrl/Cmd+Enter saves,
             // Esc closes the window.
+            .capture_action(cx.listener(|this, a: &Enter, window, cx| {
+                // The inputs bind Cmd/Ctrl+Enter to `Enter { secondary }`, an action
+                // that runs before any key handler, so it has to be caught here.
+                if a.secondary {
+                    cx.stop_propagation();
+                    this.save(window, cx);
+                }
+            }))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let k = &ev.keystroke;
                 let save = k.key == "enter" && (k.modifiers.control || k.modifiers.platform);
@@ -107,6 +144,16 @@ impl Render for QuickNote {
                     window.remove_window();
                 }
             }))
+            // The strip along the top drags the window.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(20.))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()),
+            )
             .child(
                 div().font_weight(FontWeight::BOLD).child(Styled::h(
                     Input::new(&self.title).appearance(false).text_size(ui::text_lg()).aria_label("Title"),
@@ -131,7 +178,16 @@ impl Render for QuickNote {
                         ui::pill("quick-cancel")
                             .ghost()
                             .label("Cancel")
-                            .child(ui::kbd("escape"))
+                            .child(
+                                h_flex()
+                                    .h(px(20.))
+                                    .px_1p5()
+                                    .rounded(px(6.))
+                                    .bg(theme.muted)
+                                    .text_size(ui::text_sm())
+                                    .text_color(theme.muted_foreground)
+                                    .child("esc"),
+                            )
                             .on_click(|_, window, _| window.remove_window()),
                     )
                     .child(

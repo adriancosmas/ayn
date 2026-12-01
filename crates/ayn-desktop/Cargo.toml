@@ -3,10 +3,16 @@ name = "ayn-desktop"
 version.workspace = true
 edition.workspace = true
 
+# The program is called Ayn (Ayn.exe, Ayn.app/Contents/MacOS/Ayn), not the crate name.
+[[bin]]
+name = "Ayn"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1.0.105"
 async-channel = "2.5.0"
-ayn-core = { version = "0.3.0", path = "../ayn-core", features = ["html"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+ayn-core = { version = "0.4.0", path = "../ayn-core", features = ["html"] }
 dirs = "7.0.0"
 gpui-kit = { version = "0.11.0", features = ["tree-sitter-markdown", "tree-sitter-markdown-inline", "tree-sitter-rust", "tree-sitter-tsx", "tree-sitter-typescript", "tree-sitter-javascript", "tree-sitter-python", "tree-sitter-bash", "tree-sitter-css", "tree-sitter-html", "tree-sitter-go", "tree-sitter-sql", "tree-sitter-toml", "tree-sitter-yaml"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "ico", "jpeg", "gif", "webp", "bmp"] }
@@ -24,3 +30,7 @@ tempfile = "3.27.0"
 auto-launch = "0.6.0"
 global-hotkey = "0.10.0"
 wry = "0.58.2"
+
+# Windows: the executable carries the app icon and name (see build.rs).
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

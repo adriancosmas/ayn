@@ -1,4 +1,4 @@
-# ayn
+# Ayn
 
 Local-first notes, links, snippets and prompts for developers. Find an item fast, then read or edit it.
 
@@ -17,9 +17,9 @@ Download the build for your system from [Releases](https://github.com/adriancosm
 
 | System | File | First run |
 |---|---|---|
-| Windows (x64) | `ayn-desktop-<version>-windows-x86_64.zip` | Unzip, run `ayn.exe`. SmartScreen: *More info → Run anyway* (the build is not signed). |
-| macOS (Apple Silicon / Intel) | `ayn-desktop-<version>-macos-aarch64.zip` / `-x86_64.zip` | Unzip, move `ayn.app` to Applications, right-click → *Open* the first time (not notarized). |
-| Linux (x64) | `ayn-desktop-<version>-linux-x86_64.tar.gz` | Extract, run `./ayn`. |
+| Windows (x64) | `ayn-desktop-<version>-windows-x86_64.zip` | Unzip, run `Ayn.exe`. SmartScreen: *More info → Run anyway* (the build is not signed). |
+| macOS (Apple Silicon / Intel) | `ayn-desktop-<version>-macos-aarch64.zip` / `-x86_64.zip` | Unzip, move `Ayn.app` to Applications, right-click → *Open* the first time (not notarized). |
+| Linux (x64) | `ayn-desktop-<version>-linux-x86_64.tar.gz` | Extract, run `./Ayn`. |
 
 ayn checks Releases when it starts (Settings → turn off) and offers the download when a newer version exists. Your data stays where it is between versions.
 
@@ -36,6 +36,8 @@ Snippet previews run in the system web view (WebView2 on Windows, WKWebView on m
 | `crates/ayn-server` | Sync server (axum + SQLite). |
 
 ## Run
+
+To build a program you can install (Ayn.app, Ayn.exe), see [BUILD.md](BUILD.md).
 
 Requires a recent stable Rust toolchain (edition 2024).
 

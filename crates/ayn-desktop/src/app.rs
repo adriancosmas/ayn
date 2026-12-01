@@ -75,6 +75,10 @@ pub struct AppView {
     sync_state: SyncState,
     kind: Kind,
     records: Vec<Record>,
+    /// Tag picked in the sidebar: the list then shows every kind with it.
+    tag: Option<String>,
+    /// Every tag on a live record, for the sidebar.
+    all_tags: Vec<String>,
     icons: HashMap<Uuid, PathBuf>,
     search: Entity<InputState>,
     selected: Option<Uuid>,
@@ -106,6 +110,8 @@ pub struct AppView {
     /// Shortcut waiting for its new keys (Settings).
     recording: Option<&'static str>,
     key_error: Option<SharedString>,
+    /// Outcome of the last "Change folder" in Settings: (text, is error).
+    data_dir_note: Option<(SharedString, bool)>,
     hovered: Option<Hover>,
     /// Prompt whose Copy button shows "Copied".
     /// Which copy button just fired: (record, button slot), for its "Copied" state.
@@ -119,6 +125,10 @@ pub struct AppView {
     update: UpdateState,
     /// Check GitHub for a newer release at launch (Settings).
     auto_update_check: bool,
+    /// Blurred, see-through window (Settings).
+    glass: bool,
+    /// Keys of the quick note shortcut, spelled like `ctrl-shift-space`.
+    quick_keys: String,
     /// Set after the app was updated: show "What's new in vX" once.
     updated_to: Option<String>,
 }
@@ -131,9 +141,11 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Self {
         let auto_update_check = store.pref("update_check").as_deref() != Some("off");
+        let glass = store.pref("glass").as_deref() == Some("on");
+        let quick_keys = store.pref("quick_note_keys").unwrap_or_else(|| system::DEFAULT_QUICK_KEYS.to_owned());
         let quick_note_on = system::SUPPORTED && store.pref("quick_note").as_deref() != Some("off");
         let (hotkey, hotkey_error) = if quick_note_on {
-            match system::Hotkey::register() {
+            match system::Hotkey::register(&quick_keys) {
                 Ok(h) => (Some(h), None),
                 Err(e) => (None, Some(SharedString::from(format!("{e:#}")))),
             }
@@ -142,17 +154,19 @@ impl AppView {
         };
         let (quick_saved, quick_saved_rx) = async_channel::unbounded::<()>();
         let system_tasks = vec![
-            // Global shortcut: poll for presses and open the quick note window.
-            cx.spawn(async move |this, cx| loop {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
-                let alive = this.update(cx, |this, cx| {
-                    if this.hotkey.as_ref().is_some_and(|h| h.pressed()) {
-                        this.quick_window =
-                            quicknote::open(this.quick_window, this.store.clone(), this.quick_saved.clone(), cx);
+            // Global shortcut: each press opens the quick note window.
+            cx.spawn(async move |this, cx| {
+                let presses = system::presses();
+                while presses.recv().await.is_ok() {
+                    let alive = this.update(cx, |this, cx| {
+                        if this.hotkey.is_some() {
+                            this.quick_window =
+                                quicknote::open(this.quick_window, this.store.clone(), this.quick_saved.clone(), cx);
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
                     }
-                });
-                if alive.is_err() {
-                    break;
                 }
             }),
             // A quick note was saved: refresh the list if Notes is showing.
@@ -195,6 +209,8 @@ impl AppView {
             sync,
             kind: Kind::Note,
             records: Vec::new(),
+            tag: None,
+            all_tags: Vec::new(),
             icons: HashMap::new(),
             search,
             selected: None,
@@ -205,10 +221,10 @@ impl AppView {
             _preview_creator: {
                 let handle = window.window_handle();
                 cx.spawn(async move |_, cx| loop {
-                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    cx.background_executor().timer(Duration::from_millis(50)).await;
                     let alive = cx.update_window(handle, |_, window, cx| {
                         let host = Previews::get(cx).host;
-                        if host.borrow_mut().create_pending(window, 2) {
+                        if host.borrow_mut().create_pending(window, 3) {
                             window.refresh();
                         }
                     });
@@ -245,6 +261,7 @@ impl AppView {
             keys: keys::load(&store_keys),
             recording: None,
             key_error: None,
+            data_dir_note: None,
             hovered: None,
             copied: None,
             light_stages: HashSet::new(),
@@ -261,8 +278,13 @@ impl AppView {
             quick_saved,
             _system_tasks: system_tasks,
             auto_update_check,
+            glass,
+            quick_keys,
             updated_to,
         };
+        if glass {
+            window.set_background_appearance(WindowBackgroundAppearance::Blurred);
+        }
         this.reload(cx);
         this.refresh_library(cx);
         if this.auto_update_check {
@@ -280,7 +302,25 @@ impl AppView {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        match self.store.list(self.kind) {
+        self.all_tags = self.store.all_tags().unwrap_or_default();
+        let listed = match &self.tag {
+            // A tag spans every kind, newest edit first.
+            Some(tag) => KINDS
+                .iter()
+                .map(|(kind, ..)| self.store.list(*kind))
+                .collect::<anyhow::Result<Vec<_>>>()
+                .map(|lists| {
+                    let mut all: Vec<Record> = lists
+                        .into_iter()
+                        .flatten()
+                        .filter(|r| tags_of(&r.item).iter().any(|t| t.eq_ignore_ascii_case(tag)))
+                        .collect();
+                    all.sort_by(|a, b| b.hlc.cmp(&a.hlc));
+                    all
+                }),
+            None => self.store.list(self.kind),
+        };
+        match listed {
             Ok(records) => {
                 self.icons = records
                     .iter()
@@ -294,7 +334,7 @@ impl AppView {
                 self.records = records;
                 self.error = None;
                 // Sync can bring new snippets that `@/` imports point at.
-                if self.kind == Kind::Snippet {
+                if self.kind == Kind::Snippet || self.tag.is_some() {
                     self.refresh_library(cx);
                 }
             }
@@ -331,13 +371,23 @@ impl AppView {
     fn show_kind(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         self.close_detail(cx);
         let was_settings = std::mem::take(&mut self.settings_open);
-        if kind == self.kind {
+        let had_tag = self.tag.take().is_some();
+        if kind == self.kind && !had_tag {
             if was_settings {
                 cx.notify();
             }
             return;
         }
         self.kind = kind;
+        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        self.reload(cx);
+    }
+
+    /// Sidebar tag: show everything with it. Picking it again goes back.
+    fn show_tag(&mut self, tag: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_detail(cx);
+        self.settings_open = false;
+        self.tag = if self.tag.as_deref() == Some(tag.as_str()) { None } else { Some(tag) };
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
         self.reload(cx);
     }
@@ -485,6 +535,25 @@ impl AppView {
     }
 }
 
+/// Rough card height, to balance masonry columns.
+fn est_height(item: &Item) -> f32 {
+    match item {
+        Item::Note(_) => NOTE_CARD_H,
+        Item::Bookmark(_) => LINK_CARD_H,
+        Item::Snippet(_) => SNIPPET_STAGE_H + 150.,
+        Item::Prompt(_) => CARD_H + 60.,
+    }
+}
+
+fn tags_of(item: &Item) -> &[String] {
+    match item {
+        Item::Note(n) => &n.tags,
+        Item::Bookmark(b) => &b.tags,
+        Item::Snippet(s) => &s.tags,
+        Item::Prompt(p) => &p.tags,
+    }
+}
+
 fn haystack(item: &Item) -> String {
     let mut s = match item {
         Item::Note(n) => format!("{} {} {}", n.title, n.body, n.tags.join(" ")),
@@ -540,17 +609,28 @@ fn subtitle(item: &Item) -> String {
     }
 }
 
-/// A snippet as a prompt for an AI coding agent: where each file goes and its code.
+/// A snippet as a prompt for an AI coding agent: the code, then what to do with it.
 fn snippet_for_ai(sn: &Snippet) -> String {
-    let mut out = String::from("Add this to my project");
-    if !sn.title.is_empty() {
-        out.push_str(&format!(" ({})", sn.title));
+    let name = if sn.title.trim().is_empty() { "snippet" } else { sn.title.trim() };
+    let mut out = format!("Add the \"{name}\" component to my project.\n");
+    if !sn.description.trim().is_empty() {
+        out.push_str(&format!("\n{}\n", sn.description.trim()));
     }
-    out.push_str(".\n");
     for f in &sn.files {
-        let path = if f.path.is_empty() { "a new file" } else { f.path.as_str() };
-        out.push_str(&format!("\nCreate `{path}`:\n\n```{}\n{}\n```\n", f.language, f.content.trim_end()));
+        let lang = if f.language.is_empty() && preview::is_html_file(f) { "html" } else { f.language.as_str() };
+        out.push_str(&match f.path.trim() {
+            "" => "\nCode:\n".to_owned(),
+            path => format!("\nCode for `{path}`:\n"),
+        });
+        out.push_str(&format!("\n```{lang}\n{}\n```\n", f.content.trim_end()));
     }
+    out.push_str(
+        "\n1. Read the code above first, then look at my project.\n\
+         2. Rebuild the component with what my project already uses (React, Vue, Svelte, SwiftUI or plain HTML). Keep any animation values (springs, durations, easing) exactly as written so it moves the same way.\n\
+         3. Use my colors, fonts and corner radius, and write real text for my product in place of the demo text.\n\
+         4. If I did not say where it goes, ask me before you add it to a page.\n\
+         5. Run the project, check that it works, then tell me in simple words where to see it.\n",
+    );
     out
 }
 
@@ -580,7 +660,7 @@ fn preview(item: &Item) -> String {
             .body
             .lines()
             .map(|l| l.trim().trim_start_matches(['#', '>']).trim())
-            .filter(|l| !l.is_empty() && !l.starts_with("```"))
+            .filter(|l| !l.is_empty() && !l.starts_with("```") && !l.starts_with("!["))
             .collect::<Vec<_>>()
             .join("\n"),
         Item::Bookmark(b) => b.note.clone(),
@@ -591,15 +671,21 @@ fn preview(item: &Item) -> String {
 }
 
 const CARD_MIN_W: f32 = 200.;
-/// Prompt grid column cap (see render_grid).
-const PROMPT_MAX_COLS: u16 = 4;
+/// Prompts grid columns.
+const PROMPT_COLS: u16 = 3;
+/// Notes grid columns.
+const NOTE_COLS: u16 = 3;
+/// `recording` value while the quick note shortcut waits for its new keys.
+const QUICK_NOTE_RECORDING: &str = "quick-note";
 const CARD_H: f32 = 196.;
+/// Note cards show more of the text.
+const NOTE_CARD_H: f32 = 280.;
 /// Link cards: tile row, three description lines, tags and actions.
 const LINK_CARD_H: f32 = 220.;
 /// Snippet and link cards are wider; snippet stages show this many code lines.
 const WIDE_CARD_MIN_W: f32 = 300.;
-const SNIPPET_STAGE_H: f32 = 240.;
-const SNIPPET_STAGE_LINES: usize = 11;
+const SNIPPET_STAGE_H: f32 = 380.;
+const SNIPPET_STAGE_LINES: usize = 17;
 const SIDEBAR_W: f32 = 248.;
 /// Grid and item panel stop widening here; extra window width becomes margin.
 const CONTENT_MAX_W: f32 = 1440.;
@@ -628,6 +714,21 @@ impl AppView {
             None => "system",
         };
         self.store.set_pref("theme", pref);
+        cx.notify();
+    }
+
+    fn set_glass(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.glass = on;
+        window.set_background_appearance(if on { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Opaque });
+        self.store.set_pref("glass", if on { "on" } else { "off" });
+        if !on {
+            // Give the window root its solid background back.
+            match self.store.pref("theme").as_deref() {
+                Some("light") => Theme::change(ThemeMode::Light, Some(window), cx),
+                Some("dark") => Theme::change(ThemeMode::Dark, Some(window), cx),
+                _ => Theme::sync_system_appearance(Some(window), cx),
+            }
+        }
         cx.notify();
     }
 
@@ -682,6 +783,19 @@ impl AppView {
         let Some(id) = self.recording else { return };
         let m = ev.keystroke.modifiers;
         let plain = !(m.control || m.alt || m.platform || m.function);
+        if id == QUICK_NOTE_RECORDING {
+            if ev.keystroke.key == "escape" && plain && !m.shift {
+                self.recording = None;
+                self.system_error = None;
+                cx.notify();
+            } else if plain || m.function {
+                self.system_error = Some("Hold Ctrl, Alt or Cmd together with a key.".into());
+                cx.notify();
+            } else if !matches!(ev.keystroke.key.as_str(), "shift" | "control" | "alt" | "platform" | "function") {
+                self.set_quick_keys(keys::spell(ev), cx);
+            }
+            return;
+        }
         if ev.keystroke.key == "escape" && plain && !m.shift {
             self.recording = None;
             self.key_error = None;
@@ -765,7 +879,7 @@ impl AppView {
         self.quick_note_on = on;
         self.system_error = None;
         if on {
-            match system::Hotkey::register() {
+            match system::Hotkey::register(&self.quick_keys) {
                 Ok(h) => self.hotkey = Some(h),
                 Err(e) => {
                     self.hotkey = None;
@@ -775,6 +889,26 @@ impl AppView {
         } else {
             // Dropping the registration releases the shortcut for other apps.
             self.hotkey = None;
+        }
+        cx.notify();
+    }
+
+    /// Use new keys for the quick note shortcut. A failure keeps the old ones.
+    fn set_quick_keys(&mut self, new: String, cx: &mut Context<Self>) {
+        self.recording = None;
+        self.system_error = None;
+        // Release the old keys first, so keys that overlap them can register.
+        self.hotkey = None;
+        match system::Hotkey::register(&new) {
+            Ok(h) => {
+                self.hotkey = Some(h);
+                self.store.set_pref("quick_note_keys", &new);
+                self.quick_keys = new;
+            }
+            Err(e) => {
+                self.hotkey = system::Hotkey::register(&self.quick_keys).ok();
+                self.system_error = Some(format!("{e:#}").into());
+            }
         }
         cx.notify();
     }
@@ -843,7 +977,7 @@ impl AppView {
             .id(SharedString::from(id.to_string()))
             .relative()
             .top(px(lift))
-            .h(px(CARD_H))
+            .h(px(if matches!(item, Item::Note(_)) { NOTE_CARD_H } else { CARD_H }))
             .p_4()
             .gap_2()
             .overflow_hidden()
@@ -878,16 +1012,23 @@ impl AppView {
                     } else {
                         // One truncated row per line, so the card never shows half a
                         // line.
-                        el.children(body.lines().take(if note_tags.is_empty() { 4 } else { 3 }).map(|l| div().truncate().child(l.to_owned())))
+                        el.children(body.lines().take(if matches!(item, Item::Note(_)) { 7 } else { 4 }).map(|l| div().truncate().child(l.to_owned())))
                     }),
             )
-            // Note tags as small chips along the bottom (up to 3).
-            .when(!note_tags.is_empty(), |el| {
+            // Note tags as small chips along the bottom (up to 3), and its date.
+            .when(matches!(item, Item::Note(_)), |el| {
                 el.child(
                     h_flex()
-                        .gap_1()
-                        .overflow_hidden()
-                        .children(note_tags.iter().take(3).map(|t| ui::tag_chip_small(t.clone().into(), theme))),
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .overflow_hidden()
+                                .children(note_tags.iter().take(3).map(|t| ui::tag_chip_small(t.clone().into(), theme))),
+                        )
+                        .child(div().flex_none().text_size(ui::text_sm()).text_color(theme.muted_foreground).child(ui::date(rec.hlc.ms))),
                 )
             })
             .when(!vars.is_empty() && !is_prompt, |el| {
@@ -922,7 +1063,7 @@ impl AppView {
 
     /// Link card: favicon tile and title, the page's own description, tags,
     /// and Open / Copy link.
-    fn link_card(&self, id: Uuid, b: &Bookmark, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn link_card(&self, id: Uuid, ms: u64, b: &Bookmark, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (lift, bg) = self.card_motion(id, theme, window, cx);
         let title = display_title(&Item::Bookmark(b.clone()));
         let host = subtitle(&Item::Bookmark(b.clone()));
@@ -990,6 +1131,7 @@ impl AppView {
                             .overflow_hidden()
                             .children(b.tags.iter().take(2).map(|t| ui::tag_chip_small(t.clone().into(), theme))),
                     )
+                    .child(div().flex_none().text_size(ui::text_sm()).text_color(theme.muted_foreground).child(ui::date(ms)))
                     .child(
                         ui::icon_pill(SharedString::from(format!("open-{id}")))
                             .ghost()
@@ -1018,7 +1160,7 @@ impl AppView {
 
     /// Snippet card, after designbookmark.com: a code stage (light or dark per
     /// card), title and language under it, then Copy code / Copy for AI.
-    fn snippet_card(&self, id: Uuid, sn: &Snippet, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn snippet_card(&self, id: Uuid, ms: u64, sn: &Snippet, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (lift, bg) = self.card_motion(id, theme, window, cx);
         let light = self.light_stages.contains(&id);
         let file = sn.files.first().cloned().unwrap_or_default();
@@ -1027,8 +1169,19 @@ impl AppView {
             (false, false) => format!("{} · {}", file.language, file.path),
             (false, true) => file.language.clone(),
             (true, false) => file.path.clone(),
-            (true, true) => "Snippet".into(),
+            (true, true) => String::new(),
         };
+        // Tags first; with none, the language and path.
+        let sub_line = if sn.tags.is_empty() {
+            div().truncate().text_size(rems(0.833)).text_color(theme.muted_foreground).child(detail).into_any_element()
+        } else {
+            h_flex()
+                .gap_1()
+                .overflow_hidden()
+                .children(sn.tags.iter().take(4).map(|t| ui::tag_chip_small(t.clone().into(), theme)))
+                .into_any_element()
+        };
+        let date = ui::date(ms);
         let (stage_bg, stage_fg) = if light {
             (gpui_kit::rgb(0xFFFFFF).into(), gpui_kit::rgb(0x171717).into())
         } else {
@@ -1145,25 +1298,20 @@ impl AppView {
                     .id(SharedString::from(format!("snippet-head-{id}")))
                     .items_start()
                     .gap_2()
-                    .px_3()
-                    .pt_3()
-                    .pb_2()
+                    .px_4()
+                    .pt_5()
+                    .pb_4()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
+                            .gap_2()
                             .child(div().truncate().font_weight(FontWeight::MEDIUM).child(title))
-                            .child(div().truncate().text_size(rems(0.833)).text_color(theme.muted_foreground).child(detail)),
+                            .child(sub_line),
                     )
-                    .child(
-                        ui::icon_pill(SharedString::from(format!("open-snippet-{id}")))
-                            .ghost()
-                            .icon(IconName::ExternalLink)
-                            .tooltip("Open")
-                            .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx))),
-                    ),
+                    .child(div().flex_none().pt_0p5().text_size(rems(0.833)).text_color(theme.muted_foreground).child(date))
             )
             .child(
                 h_flex()
@@ -1280,6 +1428,42 @@ impl AppView {
             .on_hover(cx.listener(move |this, on: &bool, _, cx| this.set_hover(Hover::Action(id), *on, cx)))
     }
 
+    /// Tags under the navigation: click one to list everything carrying it.
+    fn render_sidebar_tags(&self, labels: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if !labels || self.all_tags.is_empty() {
+            return div().flex_1().into_any_element();
+        }
+        let mut list = v_flex().gap_1();
+        for (ix, tag) in self.all_tags.iter().enumerate() {
+            let active = self.tag.as_deref() == Some(tag.as_str()) && !self.settings_open;
+            let name = tag.clone();
+            list = list.child(
+                h_flex()
+                    .id(("sidebar-tag", ix))
+                    .h(px(32.))
+                    .gap_3()
+                    .px(px(12.))
+                    .rounded(px(999.))
+                    .cursor_pointer()
+                    .text_size(ui::text_base())
+                    .when(active, |el| el.bg(theme.list_active).text_color(theme.foreground))
+                    .when(!active, |el| el.text_color(theme.sidebar_foreground).hover(|s| s.bg(theme.sidebar_accent)))
+                    .active(|s| s.opacity(0.85))
+                    .child(div().size(px(8.)).flex_none().rounded_full().bg(ui::tag_color(tag, theme.mode.is_dark())))
+                    .child(div().flex_1().min_w_0().truncate().child(tag.clone()))
+                    .on_click(cx.listener(move |this, _, window, cx| this.show_tag(name.clone(), window, cx))),
+            );
+        }
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .pt_4()
+            .child(div().px_3().text_size(ui::text_base()).font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child("Tags"))
+            .child(div().id("sidebar-tags").flex_1().min_h_0().overflow_y_scroll().child(list))
+            .into_any_element()
+    }
+
     fn render_sidebar(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let target = if self.sidebar_collapsed { SIDEBAR_MIN } else { SIDEBAR_W };
         let width = transition("sidebar-w", target, ui::medium(), window, cx);
@@ -1303,7 +1487,7 @@ impl AppView {
         let mut nav = v_flex().gap_2();
         for (ix, (kind, name, keys, icon)) in KINDS.iter().enumerate() {
             let (kind, name, keys, icon) = (*kind, *name, *keys, *icon);
-            let active = kind == self.kind && !self.settings_open;
+            let active = kind == self.kind && !self.settings_open && self.tag.is_none();
             let hovered = self.hovered == Some(Hover::Nav(kind));
             let transparent = theme.sidebar_accent.opacity(0.);
             let bg = ui::color(
@@ -1345,8 +1529,10 @@ impl AppView {
         let header = h_flex()
             .h(px(ui::BTN_H))
             .mb_3()
+            // Room for the traffic lights above it.
+            .when(cfg!(target_os = "macos"), |el| el.mt(px(28.)))
             .when(labels, |el| {
-                el.child(div().flex_1().pl_3().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child("ayn"))
+                el.child(div().flex_1().pl_3().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child("Ayn"))
             })
             .child(
                 ui::icon_pill("collapse")
@@ -1409,7 +1595,7 @@ impl AppView {
             .bg(theme.sidebar)
             .child(header)
             .child(nav)
-            .child(div().flex_1())
+            .child(self.render_sidebar_tags(labels, theme, cx))
             .child(
                 v_flex()
                     .gap_2()
@@ -1441,10 +1627,13 @@ impl AppView {
         let main_w = (f32::from(window.viewport_size().width) - side - 12. * 3. - 24. * 2.).min(CONTENT_MAX_W);
         // Snippet and link cards carry more (code stage, description) and need
         // more width than notes.
-        let min_w = if matches!(self.kind, Kind::Snippet | Kind::Bookmark) { WIDE_CARD_MIN_W } else { CARD_MIN_W };
+        let tagged = self.tag.is_some();
+        let min_w = if tagged || matches!(self.kind, Kind::Snippet | Kind::Bookmark) { WIDE_CARD_MIN_W } else { CARD_MIN_W };
         let cols = ((main_w + 16.) / (min_w + 16.)).floor().clamp(1., 8.) as u16;
-        // Prompts read better wide: at most 4 columns, so each card fits more text.
-        let cols = if self.kind == Kind::Prompt { cols.min(PROMPT_MAX_COLS) } else { cols };
+        // Prompts read better wide: always three across.
+        let cols = if !tagged && self.kind == Kind::Prompt { PROMPT_COLS } else { cols };
+        // Notes are always three across.
+        let cols = if !tagged && self.kind == Kind::Note { NOTE_COLS } else { cols };
 
         // `Styled::h` sets the frame height; `Input::h` would only size
         // multi-line inputs.
@@ -1484,40 +1673,66 @@ impl AppView {
         let search = h_flex()
             .gap_3()
             .child(div().flex_1().child(Styled::h(search_input.px_4(), px(ui::SEARCH_H))))
-            .child(
-                ui::pill("new")
-                    .primary()
-                    .h(px(ui::SEARCH_H))
-                    .px_5()
-                    .icon(IconName::Plus)
-                    .label("New")
-                    .children(self.hint("new"))
-                    .on_click(cx.listener(|this, _, window, cx| this.new_item(window, cx))),
-            );
+            .when(!tagged, |el| {
+                el.child(
+                    ui::pill("new")
+                        .primary()
+                        .h(px(ui::SEARCH_H))
+                        .px_5()
+                        .icon(IconName::Plus)
+                        .label("New")
+                        .children(self.hint("new"))
+                        .on_click(cx.listener(|this, _, window, cx| this.new_item(window, cx))),
+                )
+            });
 
         let content: AnyElement = if visible.is_empty() {
-            let msg: SharedString = if self.records.is_empty() {
-                empty_message(self.kind).into()
+            let place = match &self.tag {
+                Some(t) => format!("#{t}"),
+                None => label(self.kind).to_owned(),
+            };
+            let msg: SharedString = if !self.records.is_empty() {
+                format!("Nothing in {place} matches “{}”.", query.trim()).into()
+            } else if tagged {
+                format!("Nothing is tagged {place} any more.").into()
             } else {
-                format!("Nothing in {} matches “{}”.", label(self.kind), query.trim()).into()
+                empty_message(self.kind).into()
             };
             div().pt_6().text_size(ui::text_base()).text_color(theme.muted_foreground).child(msg).into_any_element()
         } else {
             let mut cards = Vec::with_capacity(visible.len());
             for rec in &visible {
                 let card = match &rec.item {
-                    Item::Bookmark(b) => self.link_card(rec.id, b, theme, window, cx),
-                    Item::Snippet(sn) => self.snippet_card(rec.id, sn, theme, window, cx),
+                    Item::Bookmark(b) => self.link_card(rec.id, rec.hlc.ms, b, theme, window, cx),
+                    Item::Snippet(sn) => self.snippet_card(rec.id, rec.hlc.ms, sn, theme, window, cx),
                     Item::Prompt(p) => {
                         let card = self.render_card(rec, theme, window, cx).into_any_element();
                         self.prompt_tile(rec.id, p, card, theme, cx)
                     }
                     Item::Note(_) => self.render_card(rec, theme, window, cx).into_any_element(),
                 };
-                cards.push(card);
+                cards.push((card, est_height(&rec.item)));
             }
-            // pt leaves room for the hover lift so the top row never clips.
-            div().grid().grid_cols(cols).gap_4().pt_1().pb_6().children(cards).into_any_element()
+            if tagged {
+                // Masonry: each card goes to the shortest column, so mixed
+                // kinds pack without gaps.
+                let mut columns: Vec<(Vec<AnyElement>, f32)> = (0..cols).map(|_| (Vec::new(), 0.)).collect();
+                for (card, h) in cards {
+                    let shortest = columns.iter_mut().min_by(|a, b| a.1.total_cmp(&b.1)).expect("at least one column");
+                    shortest.0.push(card);
+                    shortest.1 += h + 16.;
+                }
+                h_flex()
+                    .items_start()
+                    .gap_4()
+                    .pt_1()
+                    .pb_6()
+                    .children(columns.into_iter().map(|(cards, _)| v_flex().flex_1().min_w_0().gap_4().children(cards)))
+                    .into_any_element()
+            } else {
+                // pt leaves room for the hover lift so the top row never clips.
+                div().grid().grid_cols(cols).gap_4().pt_1().pb_6().children(cards.into_iter().map(|(c, _)| c)).into_any_element()
+            }
         };
 
         // On wide windows the content stops growing and stays centred.
@@ -1528,11 +1743,14 @@ impl AppView {
             .mx_auto()
             .px_6()
             .gap_5()
-            .child(div().text_size(ui::text_xl()).font_weight(FontWeight::SEMIBOLD).child(label(self.kind)))
+            .child(div().text_size(ui::text_xl()).font_weight(FontWeight::SEMIBOLD).child(match &self.tag {
+                Some(t) => format!("#{t}"),
+                None => label(self.kind).to_owned(),
+            }))
             .child(search)
             .child(div().id("grid").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.grid_scroll).child(content));
         // Replays when the section changes.
-        ui::enter(page, ("grid", self.kind as usize), cx)
+        ui::enter(page, ("grid", self.kind as usize + if tagged { 10 } else { 0 }), cx)
     }
 
     fn render_detail(&self, editor: Entity<ItemEditor>, cx: &mut Context<Self>) -> AnyElement {
@@ -1546,7 +1764,6 @@ impl AppView {
             .child(
                 h_flex().pt_1().child(
                     ui::pill("back")
-                        .ghost()
                         .icon(IconName::ArrowLeft)
                         .label("Back")
                         .children(self.hint("back"))
@@ -1569,6 +1786,63 @@ impl AppView {
 }
 
 impl AppView {
+    /// Ask for a folder; the choice takes effect at the next launch.
+    fn pick_data_dir(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Use this folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(dir) = paths.into_iter().next() else { return };
+            let _ = this.update(cx, |this, cx| {
+                this.data_dir_note = Some(match this.store.move_to(&dir) {
+                    Ok(true) => (format!("{} already has an Ayn database. Restart Ayn to use it.", dir.display()).into(), false),
+                    Ok(false) => (format!("Copied your data to {}. Restart Ayn to use it.", dir.display()).into(), false),
+                    Err(e) => (format!("Not changed: {e:#}").into(), true),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_data_card(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let note = self.data_dir_note.clone();
+        v_flex()
+            .p_5()
+            .gap_3()
+            .rounded(px(16.))
+            .bg(theme.colors.list)
+            .child(
+                h_flex()
+                    .gap_6()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Data folder"))
+                            .child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child(SharedString::from(self.store.dir().display().to_string())),
+                            ),
+                    )
+                    .child(
+                        ui::pill("change-data-dir")
+                            .ghost()
+                            .label("Change folder")
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_data_dir(cx))),
+                    ),
+            )
+            .when_some(note, |el, (text, is_error)| {
+                el.child(div().text_color(if is_error { theme.danger } else { theme.muted_foreground }).child(text))
+            })
+    }
+
     fn render_settings(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let toggle = h_flex()
             .gap_6()
@@ -1611,6 +1885,25 @@ impl AppView {
                     .on_click(cx.listener(move |this, _, window, cx| this.set_theme(mode, window, cx))),
             );
         }
+        let glass = h_flex()
+            .gap_6()
+            .p_5()
+            .rounded(px(16.))
+            .bg(theme.colors.list)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Glass window"))
+                    .child(div().text_color(theme.muted_foreground).child("A see-through window that blurs what is behind it.")),
+            )
+            .child(
+                div().flex_none().cursor_pointer().child(Switch::new("glass")
+                    .checked(self.glass)
+                    .accessibility_label("Glass window")
+                    .on_click(cx.listener(|this, on: &bool, window, cx| this.set_glass(*on, window, cx)))),
+            );
         let appearance = h_flex()
             .gap_6()
             .p_5()
@@ -1682,7 +1975,9 @@ impl AppView {
                         .gap_3()
                         .pb_6()
                         .child(appearance)
+                        .child(glass)
                         .child(toggle)
+                        .child(self.render_data_card(theme, cx))
                         // The shortcut list only matters while shortcuts are on.
                         .when(self.shortcuts, |el| el.child(list))
                         .when_some(self.key_error.clone(), |el, e| {
@@ -1715,12 +2010,12 @@ impl AppView {
             .child(
                 h_flex()
                     .gap_6()
-                    .child(row("Open ayn when you sign in", "Starts ayn with your computer.".into()))
+                    .child(row("Open Ayn when you sign in", "Starts Ayn with your computer.".into()))
                     .child(
                         div().cursor_pointer().child(
                             Switch::new("start-at-login")
                                 .checked(self.start_at_login)
-                                .accessibility_label("Open ayn when you sign in")
+                                .accessibility_label("Open Ayn when you sign in")
                                 .on_click(cx.listener(|this, on: &bool, _, cx| this.set_start_at_login(*on, cx))),
                         ),
                     ),
@@ -1730,11 +2025,30 @@ impl AppView {
                     .gap_6()
                     .child(row(
                         "Quick note shortcut",
-                        format!(
-                            "Press {} anywhere to write a note in a small window while ayn is running.",
-                            system::QUICK_NOTE_KEYS
-                        ),
+                        "Press the shortcut anywhere to write a note in a small window while Ayn is running.".into(),
                     ))
+                    .when(self.quick_note_on, |el| {
+                        let recording = self.recording == Some(QUICK_NOTE_RECORDING);
+                        el.child(if recording {
+                            div().text_color(theme.muted_foreground).child("Press the new keys, Esc cancels").into_any_element()
+                        } else {
+                            ui::kbd(&self.quick_keys).into_any_element()
+                        })
+                        .child(
+                            ui::pill("change-quick-keys")
+                                .ghost()
+                                .label(if recording { "Cancel" } else { "Change" })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.recording == Some(QUICK_NOTE_RECORDING) {
+                                        this.recording = None;
+                                        this.system_error = None;
+                                        cx.notify();
+                                    } else {
+                                        this.start_recording(QUICK_NOTE_RECORDING, window, cx);
+                                    }
+                                })),
+                        )
+                    })
                     .child(
                         div().cursor_pointer().child(
                             Switch::new("quick-note")
@@ -1773,7 +2087,7 @@ impl AppView {
                             .flex_1()
                             .min_w_0()
                             .gap_1()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("ayn {VERSION}")))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Ayn {VERSION}")))
                             .child(div().text_color(color).child(status)),
                     )
                     .map(|el| match available {
@@ -1796,11 +2110,11 @@ impl AppView {
             .child(
                 h_flex()
                     .gap_4()
-                    .child(div().flex_1().text_color(theme.muted_foreground).child("Check for updates when ayn starts"))
+                    .child(div().flex_1().text_color(theme.muted_foreground).child("Check for updates when Ayn starts"))
                     .child(
                         div().cursor_pointer().child(Switch::new("auto-update")
                             .checked(self.auto_update_check)
-                            .accessibility_label("Check for updates when ayn starts")
+                            .accessibility_label("Check for updates when Ayn starts")
                             .on_click(cx.listener(|this, on: &bool, _, cx| this.set_auto_update_check(*on, cx)))),
                     ),
             )
@@ -1812,7 +2126,20 @@ impl Render for AppView {
         if let Some(rec) = self.pending_reopen.take() {
             self.open_editor(rec, window, cx);
         }
-        let theme = cx.theme().clone();
+        let mut theme = cx.theme().clone();
+        if self.glass {
+            // The window root paints the page background under this view, so it
+            // is the one to make see-through, or the blur never shows. A theme
+            // change brings the solid colour back, so this runs again then.
+            if cx.theme().tokens.background.color.a > 0.6 {
+                Theme::update(cx, |t| t.tokens.background = t.tokens.background.color.opacity(0.55).into());
+                cx.notify();
+            }
+            // See-through surfaces over the blurred window.
+            theme.sidebar = theme.sidebar.opacity(0.45);
+            theme.colors.list = theme.colors.list.opacity(0.6);
+            theme.list_hover = theme.list_hover.opacity(0.7);
+        }
 
         // Native previews draw over everything: hide all that this screen
         // does not show. Visible ones are placed by their stage while painting.
@@ -1824,9 +2151,14 @@ impl Render for AppView {
                         expected.insert(format!("detail-{id}"));
                     }
                 }
-                None if self.kind == Kind::Snippet => {
+                None if self.kind == Kind::Snippet || self.tag.is_some() => {
                     // Only cards that pass the search are on screen.
-                    expected.extend(self.visible(cx).iter().map(|r| format!("card-{}", r.id)));
+                    expected.extend(
+                        self.visible(cx)
+                            .iter()
+                            .filter(|r| matches!(r.item, Item::Snippet(_)))
+                            .map(|r| format!("card-{}", r.id)),
+                    );
                 }
                 None => {}
             }
@@ -1846,7 +2178,7 @@ impl Render for AppView {
             .key_context("AynApp")
             .capture_key_down(|_, _, cx| Previews::get(cx).host.borrow_mut().note_input())
             .track_focus(&self.focus)
-            .bg(theme.background)
+            .when(!self.glass, |el| el.bg(theme.background))
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
@@ -1856,7 +2188,7 @@ impl Render for AppView {
                 }
             }))
             .on_action(cx.listener(|this, _: &NewItem, window, cx| {
-                if this.live() {
+                if this.live() && this.tag.is_none() {
                     this.new_item(window, cx)
                 }
             }))

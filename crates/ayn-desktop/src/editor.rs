@@ -96,6 +96,8 @@ pub struct ItemEditor {
     known_tags: Rc<RefCell<Vec<SharedString>>>,
     fields: Fields,
     last_saved: Item,
+    /// Clock time of the last write, shown as the edit date.
+    edited_ms: u64,
     save_error: Option<SharedString>,
     copied: Option<usize>,
     /// Delete confirmation dialog is showing.
@@ -111,7 +113,7 @@ pub struct ItemEditor {
 type TagBox = ComboboxState<Vec<SharedString>>;
 
 /// Snippet detail: preview stage height (collapsed).
-const DETAIL_STAGE_H: f32 = 380.;
+const DETAIL_STAGE_H: f32 = 560.;
 const PACKAGE_MANAGERS: [&str; 4] = ["bun", "npm", "pnpm", "yarn"];
 /// `copied` slots past the file indices, so each Copy button confirms alone.
 const INSTALL_COPY_SLOT: usize = 1000;
@@ -283,6 +285,7 @@ impl ItemEditor {
             known_tags,
             fields,
             last_saved: item,
+            edited_ms: record.hlc.ms,
             save_error: None,
             copied: None,
             confirm_delete: false,
@@ -413,6 +416,7 @@ impl ItemEditor {
         match self.store.save(Some(self.id), item) {
             Ok(rec) => {
                 self.last_saved = rec.item.clone();
+                self.edited_ms = rec.hlc.ms;
                 self.save_error = None;
                 cx.emit(EditorEvent::Saved(rec));
             }
@@ -649,11 +653,14 @@ impl Render for ItemEditor {
 
         let tags = self.render_tags(cx);
         let content = {
-            let tag_width = if matches!(self.fields, Fields::Note { .. }) { px(720.) } else { px(560.) };
+            let narrow_tags = !matches!(self.fields, Fields::Note { .. });
             v_flex()
                 .size_full()
                 .child(h_flex().gap_2().px_6().pt_5().child(title_input).child(delete))
-                .child(div().px_6().pt_2().pb_4().max_w(tag_width).child(tags))
+                // Inputs inset their text (10px plus the big title's side bearing);
+                // the date and tags are nudged to start where the title and body text do.
+                .child(div().px_6().pl(px(38.)).pt_1().text_color(theme.muted_foreground).child(format!("Edited {}", ui::date_full(self.edited_ms))))
+                .child(div().px_6().pl(px(35.)).pt_2().pb_4().when(narrow_tags, |el| el.max_w(px(560.))).child(tags))
                 .child(div().flex_1().min_h_0().child(body))
         };
 
@@ -749,8 +756,8 @@ impl ItemEditor {
             .track_scroll(scroll)
             .px_6()
             .pb_6()
-            // 45rem keeps lines readable on wide windows.
-            .child(div().max_w(rems(45.)).child(blocks))
+            // The 20px grip column hangs into the padding, so the text lines up with the title.
+            .child(div().ml(px(-20.)).child(blocks))
             .into_any_element()
     }
 
@@ -890,6 +897,27 @@ impl ItemEditor {
         if expanded {
             return div().size_full().px_6().pb_6().child(stage).into_any_element();
         }
+        // A snippet with nothing to render (a new one, plain CSS) gets no empty
+        // stage: one hint line under the code says what previews.
+        let previewable = preview::enabled() && preview::is_previewable(&saved);
+        let preview_hint = if !preview::platform_supported() {
+            "Live preview is available on Windows and macOS."
+        } else if !preview::enabled() {
+            "Live preview is turned off (AYN_NO_PREVIEW is set)."
+        } else {
+            "Live preview shows React (.tsx, .jsx) and HTML files."
+        };
+        let section = |title: &'static str, hint: Option<&'static str>, body: AnyElement| {
+            v_flex()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .when_some(hint, |el, h| el.child(div().text_color(theme.muted_foreground).child(h))),
+                )
+                .child(body)
+        };
 
         // ---- code panel: file tabs, copy, path/language, editor ----
         let mut tabs = h_flex().p_1().gap_1().rounded(px(999.)).bg(theme.muted);
@@ -917,10 +945,10 @@ impl ItemEditor {
         let lines = content.lines().count().max(1);
         let copied = self.copied == Some(active);
         let code_panel = v_flex()
-            .p_2()
-            .gap_2()
+            .p_3()
+            .gap_3()
             .rounded(px(20.))
-            .bg(theme.colors.list.opacity(0.0))
+            .bg(theme.muted.opacity(0.4))
             .child(
                 h_flex()
                     .gap_2()
@@ -959,7 +987,7 @@ impl ItemEditor {
             .child({
                 // Full height (no inner scroll); long code folds to FOLD_LINES
                 // behind a fade until "Show code".
-                let panel_bg = theme.colors.list.blend(theme.muted.opacity(0.5));
+                let panel_bg = theme.background;
                 let foldable = lines > ui::FOLD_LINES;
                 let shown = if foldable && !code_open { ui::FOLD_LINES } else { lines };
                 v_flex()
@@ -1014,8 +1042,8 @@ impl ItemEditor {
                     .pb_8()
                     .gap_5()
                     .child(Input::new(description).aria_label("Description"))
-                    .child(stage)
-                    .child(code_panel)
+                    .when(previewable, |el| el.child(section("Preview", None, stage)))
+                    .child(section("Code", (!previewable).then_some(preview_hint), code_panel.into_any_element()))
                     .child(install),
             )
             .into_any_element()
@@ -1062,11 +1090,11 @@ impl ItemEditor {
             });
         }
         if !preview::is_previewable(saved) {
-            return note("Live preview shows React components (.tsx / .jsx files).");
+            return note("Live preview shows React (.tsx, .jsx) and HTML files.");
         }
         let previews = Previews::get(cx);
         let Some(html) = preview::page(saved, &previews.library.borrow(), cx.theme().mode.is_dark(), true, 20.) else {
-            return note("Live preview shows React components (.tsx / .jsx files).");
+            return note("Live preview shows React (.tsx, .jsx) and HTML files.");
         };
         let blocked = self.confirm_delete || self.tags_open.get();
         frame()
@@ -1229,15 +1257,11 @@ impl ItemEditor {
     }
 
     fn render_prompt(&self, theme: &Theme, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Fields::Prompt { description, body, scroll, vars, error } = &self.fields else { unreachable!() };
+        let Fields::Prompt { body, scroll, vars, error, .. } = &self.fields else { unreachable!() };
         let copied = self.copied == Some(0);
 
         let form = if vars.is_empty() {
-            div()
-                .text_size(ui::text_base())
-                .text_color(theme.muted_foreground)
-                .child("Add {{name}} or {{name:default}} to the prompt to get a fill-in field here.")
-                .into_any_element()
+            div().into_any_element()
         } else {
             v_flex()
                 .gap_2()
@@ -1262,7 +1286,6 @@ impl ItemEditor {
             .px_6()
             .pb_4()
             .gap_3()
-            .child(Input::new(description).aria_label("Description"))
             .child(
                 div()
                     .id("prompt-scroll")
@@ -1270,15 +1293,22 @@ impl ItemEditor {
                     .min_h(rems(8.))
                     .overflow_y_scroll()
                     .track_scroll(scroll)
-                    .child(div().max_w(rems(45.)).child(body.clone())),
+                    .child(div().ml(px(-20.)).child(body.clone())),
             )
             .child(form)
             .child(
                 h_flex()
                     .gap_3()
-                    .justify_end()
-                    .when_some(error.clone(), |el, err| {
-                        el.child(div().flex_1().text_size(ui::text_base()).text_color(theme.danger).child(err))
+                    .items_center()
+                    // Left of the button: the error, else a hint on fill-in fields.
+                    .child(match error.clone() {
+                        Some(err) => div().flex_1().text_size(ui::text_base()).text_color(theme.danger).child(err),
+                        None if vars.is_empty() => div()
+                            .flex_1()
+                            .text_size(ui::text_base())
+                            .text_color(theme.muted_foreground)
+                            .child("Add {{name}} or {{name:default}} to the prompt to get a fill-in field."),
+                        None => div().flex_1(),
                     })
                     .child(
                         ui::pill("copy-prompt")

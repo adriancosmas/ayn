@@ -6,7 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 axum = "0.8.9"
-ayn-core = { version = "0.3.0", path = "../ayn-core", features = ["html"] }
+ayn-core = { version = "0.4.0", path = "../ayn-core", features = ["html"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "charset", "http2", "gzip"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
