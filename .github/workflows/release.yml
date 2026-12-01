@@ -34,10 +34,10 @@ jobs:
       matrix:
         include:
           - { runner: windows-latest, os: windows, arch: x86_64, target: x86_64-pc-windows-msvc, test: true }
-          - { runner: macos-14, os: macos, arch: aarch64, target: aarch64-apple-darwin, test: true }
+          - { runner: macos-latest, os: macos, arch: aarch64, target: aarch64-apple-darwin, test: true }
           # Intel Macs: cross-compiled on the Apple Silicon runner (Intel runners
           # are being retired), so its tests cannot run here.
-          - { runner: macos-14, os: macos, arch: x86_64, target: x86_64-apple-darwin, test: false }
+          - { runner: macos-latest, os: macos, arch: x86_64, target: x86_64-apple-darwin, test: false }
           - { runner: ubuntu-22.04, os: linux, arch: x86_64, target: x86_64-unknown-linux-gnu, test: true }
     steps:
       - uses: actions/checkout@v4
